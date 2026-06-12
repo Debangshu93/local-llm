@@ -1,0 +1,333 @@
+================================================================================
+FILE: src/models/tiny_model.cpp  (184 lines)
+FILE: src/models/models.h        ( 36 lines)
+================================================================================
+
+PURPOSE
+-------
+Implements the single supported model architecture: a minimal educational
+transformer with no positional encoding, no GQA, no MoE, and no per-layer
+parameter variation. Designed to be readable in one sitting.
+
+ARCHITECTURAL CONTEXT
+---------------------
+llama_model (base class, llama-model.h)
+    └── llama_model_tiny (this file)
+            ├── load_arch_hparams  — no-op (base handles all needed keys)
+            ├── load_arch_tensors  — registers every weight tensor by name
+            └── build_arch_graph   — constructs the forward-pass compute graph
+                    └── graph (inner class) : llm_graph_context
+                            └── calls build_transformer(model)   [llama-graph.cpp]
+
+The base class (llama_model.cpp) calls these three virtual methods in order:
+    load_arch_hparams  ← called from load_hparams()
+    load_arch_tensors  ← called from load_tensors()
+    build_arch_graph   ← called from build_graph() at inference time
+
+DEPENDENCIES
+------------
+    models.h             — declares llama_model_tiny
+    llama-model.h        — base class llama_model, llama_layer struct
+    llama-graph.h        — llm_graph_context (graph builds via build_transformer)
+    llama-model-loader.h — llama_model_loader (register_tensor API)
+    llama-hparams.h      — hparams.n_embd, hparams.n_ff(), hparams.n_layer
+    llama-vocab.h        — vocab.n_tokens()
+
+CONFIGURATION (DEMO VALUES)
+---------------------------
+    n_embd  = 128    hidden state dimension
+    n_head  = 4      attention heads   → head_dim = 128 / 4 = 32
+    n_ff    = 512    FFN intermediate dimension
+    n_layer = 1      single transformer block
+
+TENSOR CATALOGUE (what the GGUF file must contain)
+---------------------------------------------------
+Global:
+    "token_embedding"        [n_embd, n_vocab]   embedding table
+    "norm_final"             [n_embd]             final RMSNorm scale
+    "output_projection"      [n_embd, n_vocab]    LM head projection
+
+Per layer (il = 0, 1, …, n_layer-1):
+    "blk.<il>.norm1"           [n_embd]             pre-attention RMSNorm
+    "blk.<il>.attention_wq"    [n_embd, n_embd]     Q projection
+    "blk.<il>.attention_wk"    [n_embd, n_embd]     K projection
+    "blk.<il>.attention_wv"    [n_embd, n_embd]     V projection
+    "blk.<il>.attention_wo"    [n_embd, n_embd]     output projection
+    "blk.<il>.norm2"           [n_embd]             pre-FFN RMSNorm
+    "blk.<il>.ffn_gate"        [n_embd, n_ff]       SwiGLU gate branch
+    "blk.<il>.ffn_up"          [n_embd, n_ff]       SwiGLU value branch
+    "blk.<il>.ffn_down"        [n_ff,   n_embd]     SwiGLU output projection
+
+
+================================================================================
+models.h — TYPE: llama_model_tiny
+================================================================================
+
+DECLARATION (lines 18–35):
+
+    struct llama_model_tiny : public llama_model {
+        explicit llama_model_tiny(const struct llama_model_params & params)
+            : llama_model(params) {}
+
+        void load_arch_hparams(llama_model_loader & ml) override;
+        void load_arch_tensors(llama_model_loader & ml) override;
+
+        struct graph : public llm_graph_context {
+            graph(const llama_model & model, const llm_graph_params & params);
+        };
+
+        std::unique_ptr<llm_graph_context> build_arch_graph(
+                const llm_graph_params & params) const override;
+    };
+
+KEY DESIGN POINTS:
+
+1. Inherits all shared weight tensors from llama_model:
+       tok_embd, output_norm, output, layers[]
+   So tiny_model only needs to fill in the values, not declare the fields.
+
+2. The inner struct `graph` inherits llm_graph_context and calls
+   build_transformer(model) in its constructor. The inheritance means graph
+   has direct access to all builder helpers (build_attn_mha, ggml op calls).
+
+3. build_arch_graph() is a one-liner factory:
+       return std::make_unique<graph>(*this, params);
+   This is the virtual dispatch point: llama_model::build_graph() calls this,
+   which constructs the graph object, which runs build_transformer in its ctor.
+
+
+================================================================================
+FUNCTION: load_arch_hparams  (tiny_model.cpp line 92)
+================================================================================
+
+    void llama_model_tiny::load_arch_hparams(llama_model_loader & /*ml*/) {}
+
+PURPOSE: Architecture-specific hyperparameter loading hook. The tiny_model
+architecture needs nothing beyond what the base load_hparams() already reads
+(n_embd, n_layer, n_attn_heads, n_ffn_dim, f_norm_rms_eps). Body is empty.
+
+CALL SITE: llama_model::load_hparams() (llama-model.cpp:53) calls
+    load_arch_hparams(ml)   ← virtual dispatch → this function
+after reading the five standard GGUF keys.
+
+LINE-BY-LINE:
+    Line 92: Intentional no-op. The `/*ml*/` comment suppresses the
+             "unused parameter" warning while making it clear the parameter
+             is available for subclasses that need extra keys.
+
+
+================================================================================
+FUNCTION: load_arch_tensors  (tiny_model.cpp lines 120–148)
+================================================================================
+
+PURPOSE: Register every weight tensor the architecture needs with the model
+loader. After this call, all model struct fields (tok_embd, layers[il].wq,
+etc.) hold valid ggml_tensor* pointers. The actual weight bytes are not in
+memory yet — that happens when ml.load() is called by load_tensors().
+
+SIGNATURE:
+    void llama_model_tiny::load_arch_tensors(llama_model_loader & ml)
+
+LINE-BY-LINE WALKTHROUGH:
+
+Line 121: const int64_t n_embd  = hparams.n_embd;
+    Extract the hidden dimension. Used for all projection shape declarations.
+
+Line 122: const int64_t n_ff    = hparams.n_ff();
+    n_ff() returns n_ffn_dim if set, else default 4*n_embd = 512.
+    This is the SwiGLU intermediate size.
+
+Line 123: const int64_t n_vocab = vocab.n_tokens();
+    Vocabulary size, needed for embedding and LM-head tensor shapes.
+
+Line 126: tok_embd = ml.register_tensor("token_embedding", {n_embd, n_vocab});
+    Registers the embedding table. Shape [n_embd, n_vocab] means: one
+    n_embd-dimensional embedding vector per vocabulary token.
+    register_tensor verifies the GGUF file has this tensor with exactly
+    these dimensions before returning a ggml_tensor* descriptor.
+
+Lines 129–143: for (int il = 0; il < hparams.n_layer; ++il)
+    With n_layer=1 this runs once. For n_layer=N it registers N sets.
+
+Line 130: const std::string b = "blk." + std::to_string(il) + ".";
+    Constructs the key prefix "blk.0." for layer 0.
+
+Line 133: layer.attn_norm = ml.register_tensor(b + "norm1", {n_embd});
+    1D RMSNorm scale: one scalar per hidden dimension.
+    Applied as: normed = rms_norm(x) * attn_norm
+
+Lines 135–138: Q/K/V/O projections.
+    All are square [n_embd, n_embd] for this model (n_head_kv == n_head).
+    Shape convention: [rows, cols] with ggml using column-major, so
+    a [n_embd, n_embd] matrix multiplied by [n_embd, n_tokens] gives
+    [n_embd, n_tokens] — the standard projection.
+
+Line 140: layer.ffn_norm = ml.register_tensor(b + "norm2", {n_embd});
+    Second RMSNorm, applied before the FFN sub-layer.
+
+Lines 141–143: SwiGLU weights.
+    ffn_gate: [n_embd, n_ff]  — gate branch
+    ffn_up:   [n_embd, n_ff]  — value branch
+    ffn_down: [n_ff,   n_embd] — projects back to hidden dimension
+    Note: ffn_down has the reversed shape. The FFN computes:
+        gate = silu(cur @ ffn_gate)     shape [n_ff, n_tokens]
+        up   = cur @ ffn_up             shape [n_ff, n_tokens]
+        out  = (gate ⊙ up) @ ffn_down  shape [n_embd, n_tokens]
+
+Lines 146–147: Global post-transformer weights.
+    output_norm: [n_embd]        — final RMSNorm scale
+    output:      [n_embd, n_vocab] — LM head (unembedding) projection
+
+
+================================================================================
+FUNCTION: graph::graph  (tiny_model.cpp lines 173–178)
+================================================================================
+
+PURPOSE: Constructor for the inner graph class. Constructs the full compute
+graph DAG by calling build_transformer(model). All computation is defined here
+at graph-build time; nothing is numerically computed yet.
+
+SIGNATURE:
+    llama_model_tiny::graph::graph(
+        const llama_model      & model,
+        const llm_graph_params & params)
+        : llm_graph_context(params) {
+        build_transformer(model);
+    }
+
+LINE-BY-LINE:
+
+Line 176: : llm_graph_context(params)
+    Base class constructor (llama-graph.cpp line 81). Unpacks all fields from
+    params into member variables: n_embd, n_layer, n_head, n_embd_head, etc.
+    Also sets ctx0 = res->ctx_compute.get() and gf = res->gf, making the
+    graph context aliases into the pre-allocated graph result.
+
+Line 177: build_transformer(model);
+    The actual work: walks through embedding → layers → output norm → logits,
+    appending ggml op nodes to gf. After this returns, gf is a complete DAG.
+    Implemented in llama-graph.cpp. See doc 07 for a full walkthrough.
+
+INHERITANCE CHAIN:
+    graph → llm_graph_context
+    The inheritance means graph has direct access to:
+        ctx0 (ggml_context for node allocation)
+        gf   (the ggml_cgraph being built)
+        hparams, cparams, ubatch (computation parameters)
+        mctx (KV cache context, needed for cache scatter ops)
+        build_attn_mha() (multi-head attention builder)
+
+
+================================================================================
+FUNCTION: build_arch_graph  (tiny_model.cpp lines 180–183)
+================================================================================
+
+PURPOSE: Virtual factory method that creates and returns a fully-constructed
+graph object. Called by llama_model::build_graph() at inference time.
+
+SIGNATURE:
+    std::unique_ptr<llm_graph_context> llama_model_tiny::build_arch_graph(
+        const llm_graph_params & params) const
+
+LINE-BY-LINE:
+Line 182: return std::make_unique<graph>(*this, params);
+    Constructs graph(*this, params). The graph constructor calls
+    build_transformer() in its initializer, so by the time this returns,
+    the compute graph is already fully built inside params.res->gf.
+
+CALLER:
+    llama_model::build_graph() (llama-model.cpp:128):
+        std::unique_ptr<llm_graph_context> ctx = build_arch_graph(params);
+        ctx->res->set_outputs();
+        return ctx->res->gf;
+
+
+================================================================================
+CALL GRAPH
+================================================================================
+
+Incoming (who calls this file):
+    llama_model_create()           → new llama_model_tiny(params)
+    llama_model::load_hparams()    → load_arch_hparams(ml)   [no-op]
+    llama_model::load_tensors()    → load_arch_tensors(ml)
+    llama_model::build_graph()     → build_arch_graph(params)
+                                       → graph::graph(model, params)
+                                           → build_transformer(model)
+
+Outgoing (what this file calls):
+    ml.register_tensor(name, shape)    — declares tensor, verifies shape
+    hparams.n_ff()                     — FFN intermediate size
+    vocab.n_tokens()                   — vocabulary size
+    build_transformer(model)           — constructs full forward-pass DAG
+    std::make_unique<graph>(...)       — factory wrapper
+
+
+================================================================================
+DATA FLOW
+================================================================================
+
+At load time (called once):
+    GGUF file
+        ↓ ml.register_tensor("token_embedding", {n_embd, n_vocab})
+    ggml_tensor* tok_embd           ← stored in model struct
+        ↓ (repeated for all tensors)
+    All model fields populated with tensor descriptors (data null until ml.load())
+
+At graph build time (called every decode step):
+    build_arch_graph(params)
+        ↓ graph constructor
+    build_transformer(model)
+        ↓ appends ggml op nodes to gf
+    ggml_cgraph * gf
+        ↓ llama_context::build_graph()
+    ggml_backend_sched_alloc_graph()  ← assigns ops to CPU/GPU
+        ↓
+    set_inputs()                       ← writes token IDs, KV indices, mask
+        ↓
+    ggml_backend_sched_graph_compute_async()   ← actually executes
+
+
+================================================================================
+SYSTEMS ANALYSIS
+================================================================================
+
+ARCHITECTURE AS DOCUMENTATION:
+The tensor name strings in load_arch_tensors() ARE the format specification
+for GGUF files that this model can read. Any tool that generates weights must
+produce tensors with exactly these names and shapes.
+
+NO POSITIONAL ENCODING:
+The build_transformer() call produces content-based attention only. Tokens
+at different positions are treated identically except for their content.
+This is pedagogically appropriate — RoPE would add complexity without changing
+the learning trajectory.
+
+VIRTUAL DISPATCH OVERHEAD:
+build_arch_graph() is called once per decode step (not per token). The virtual
+dispatch cost is negligible. The pattern enables multiple architectures to
+coexist in the same binary (just add another llama_model_tiny subclass).
+
+INNER CLASS PATTERN:
+The graph inner class exists to keep build_transformer close to the tensor
+declarations that it uses, making it easy to verify that registered tensor
+shapes match the matmul dimensions in the forward pass. The constructor is
+the "contract": register this set of tensors → produce this compute graph.
+
+
+================================================================================
+END-OF-FILE SUMMARY
+================================================================================
+
+CORE CONCEPTS TAUGHT:
+1. Two-phase model loading: register (describe) then load (allocate + copy).
+2. The compute graph is built fresh each decode step, not stored.
+3. A "graph" is just a DAG of tensor op descriptions — no numbers computed yet.
+4. RMSNorm uses a learned scale vector (element-wise multiply after normalize).
+5. SwiGLU has two parallel projections: gating (silu) and value (linear).
+
+CRITICAL FUNCTIONS:
+    load_arch_tensors — the complete weight tensor catalogue
+    graph::graph      — triggers the entire forward-pass graph construction
+
+SUGGESTED NEXT FILE:
+    docs/02_model_loader.txt — how register_tensor and load() work internally

@@ -1,0 +1,666 @@
+================================================================================
+TOPIC: Complete End-to-End Inference Walkthrough
+COVERS: From model file on disk to generated token text
+ENTRY POINT: tools/cli/cli.cpp
+================================================================================
+
+# PURPOSE
+
+This document traces a complete inference run from first principles:
+loading a GGUF model → creating an inference context → tokenizing a prompt →
+prefilling → autoregressive decode → extracting tokens.
+
+Every step is traced to the exact function responsible. Cross-references to
+the other docs are provided so readers can drill into any subsystem.
+
+The example prompt: "The capital of France is"
+Expected output: "Paris"
+
+
+================================================================================
+# PHASE 0: PROGRAM STARTUP
+
+## Entry point: main() — cli.cpp lines 58–119
+
+    llama_backend_init();
+
+Calls ggml_backend_load_all(): discovers and registers all available compute
+backends (CUDA, Metal, Vulkan, CPU) from shared libraries or compiled-in plugins.
+After this, ggml_backend_dev_count() returns the number of available devices.
+Must be called once before any model loading.
+
+
+================================================================================
+# PHASE 1: MODEL LOADING
+
+## Step 1.1 — Create model loader  (cli.cpp lines 66–75)
+
+    llama_model_params model_params = {};
+    model_params.n_gpu_layers = -1;   // offload all layers
+    llama_model * model = llama_model_load_from_file(argv[1], model_params);
+
+llama_model_load_from_file (not shown in this codebase, inferred from context):
+    llama_model_loader ml(path)     ← parse GGUF header, kv pairs, tensor info
+    llama_model * m = llama_model_create(ml, params)  → new llama_model_tiny(params)
+    m->load_hparams(ml)             ← read n_embd, n_layer, n_head, etc.
+    m->load_vocab(ml)               ← read token strings and special IDs
+    m->load_tensors(ml)             ← register, allocate, read weights
+    return m
+
+## Step 1.2 — GGUF parsing (llama_model_loader constructor — llama-model-loader.cpp:40–78)
+
+The GGUF file layout is parsed in one pass:
+  [header] → magic + version + n_tensors + n_kv
+  [key-value pairs] → typed scalars: "llm.embedding_length" = 128, etc.
+  [tensor info] → per-tensor: name, shape, dtype, data_offset
+  [padding]
+  [tensor data] → raw bytes (not read yet)
+
+Result: gguf_context with kv metadata, ggml_context with tensor descriptors (data=null).
+Detail: see docs/02_model_loader.txt
+
+## Step 1.3 — Hyperparameter loading  (llama_model::load_hparams — llama-model.cpp:44–54)
+
+    hparams.n_ctx_train = ml.read_u32("llm.context_length")   → 128
+    hparams.n_embd      = ml.read_u32("llm.embedding_length")  → 128
+    hparams.n_layer     = ml.read_u32("llm.block_count")       → 1
+    ml.try_read_u32("llm.attention.head_count", n_attn_heads)  → 4
+    ml.try_read_u32("llm.feed_forward_length", n_ffn_dim)      → 512
+    ml.try_read_f32("llm.attention.layer_norm_rms_epsilon", f) → 1e-5
+
+After this: hparams is fully populated. n_embd_head() = 128/4 = 32.
+Detail: see docs/03_model.txt
+
+## Step 1.4 — Vocabulary loading  (llama_vocab::load — llama-vocab.cpp)
+
+Reads token strings from the GGUF tokenizer section.
+Maps integer IDs ↔ string tokens. Stores BOS, EOS, PAD special token IDs.
+
+## Step 1.5 — Weight tensor loading  (llama_model::load_tensors — llama-model.cpp:75–108)
+
+Phase A: Backend selection.
+    n_gpu_layers=-1 → find first non-CPU device → weight_buft = GPU buffer type.
+    (Or CPU buffer type if no GPU available.)
+
+Phase B: Register tensors  [llama_model_tiny::load_arch_tensors]:
+    tok_embd = ml.register_tensor("token_embedding", {128, n_vocab})
+    layers[0].attn_norm = ml.register_tensor("blk.0.norm1", {128})
+    layers[0].wq        = ml.register_tensor("blk.0.attention_wq", {128, 128})
+    layers[0].wk        = ml.register_tensor("blk.0.attention_wk", {128, 128})
+    layers[0].wv        = ml.register_tensor("blk.0.attention_wv", {128, 128})
+    layers[0].wo        = ml.register_tensor("blk.0.attention_wo", {128, 128})
+    layers[0].ffn_norm  = ml.register_tensor("blk.0.norm2",        {128})
+    layers[0].ffn_gate  = ml.register_tensor("blk.0.ffn_gate",  {128, 512})
+    layers[0].ffn_up    = ml.register_tensor("blk.0.ffn_up",    {128, 512})
+    layers[0].ffn_down  = ml.register_tensor("blk.0.ffn_down",  {512, 128})
+    output_norm = ml.register_tensor("norm_final",         {128})
+    output      = ml.register_tensor("output_projection",  {128, n_vocab})
+    register_tensor verifies shape against GGUF file. Throws on mismatch.
+
+Phase C: Load data  [ml.load(weight_buft)]:
+    ggml_backend_alloc_ctx_tensors_from_buft → one contiguous GPU buffer.
+    For each tensor: file.seekg(offset); file.read(bytes); ggml_backend_tensor_set.
+    tensor_set for GPU: cudaMemcpy(device_ptr, read_buf, n_bytes, H2D).
+    Result: all weight tensors have live data in GPU VRAM.
+    Transfer ownership to ctxs_bufs for lifetime management.
+
+State after Phase 1:
+    model.hparams: { n_embd=128, n_layer=1, n_attn_heads=4, n_ff=512 }
+    model.vocab: token → ID mapping, ID → string mapping
+    model.tok_embd, model.layers[0].{wq,wk,...}, model.output_norm, model.output:
+        → pointers into GPU buffer (live F32/F16 weight data)
+
+
+================================================================================
+# PHASE 2: CONTEXT CREATION
+
+## Step 2.1 — Set context parameters  (cli.cpp lines 77–86)
+
+    llama_context_params ctx_params = {};
+    ctx_params.n_ctx           = 2048;   // context window length
+    ctx_params.n_batch         = 512;    // max tokens per decode() call
+    ctx_params.n_ubatch        = 512;    // max tokens per microbatch
+    ctx_params.n_seq_max       = 1;      // one sequence at a time
+    ctx_params.n_threads       = 8;
+    ctx_params.n_threads_batch = 8;
+    ctx_params.offload_kqv     = true;   // K/V cache on GPU
+    llama_context ctx(*model, ctx_params);
+
+## Step 2.2 — Constructor: derive cparams  (llama-context.cpp lines 61–90)
+
+    cparams.n_ctx     = GGML_PAD(2048, 256) = 2048
+    cparams.n_ctx_seq = GGML_PAD(2048/1, 256) = 2048   (one sequence)
+    cparams.n_batch   = min(2048, 512) = 512
+    cparams.n_ubatch  = min(512, 512)  = 512
+    cparams.flash_attn = true
+    cparams.offload_kqv = true
+
+## Step 2.3 — initialize_backends()  (llama-context.cpp lines 103–133)
+
+    ggml_backend_dev_count() → 2 (CUDA:0, CPU)
+    Iteration order: CUDA:0 → backend[0]; CPU → backend[1]
+    backend_ptrs: [CUDA_handle, CPU_handle]
+    backend_buft: [CUDA_buft, CPU_buft]
+    set_n_threads_fns: [("ggml_backend_set_n_threads", CUDA_fn), (..., CPU_fn)]
+
+## Step 2.4 — initialize_scheduler()  (llama-context.cpp lines 148–162)
+
+    sched = ggml_backend_sched_new(backend_ptrs, backend_buft, 2, max_nodes, false, true)
+    gf_res = new llm_graph_result(max_nodes)
+        → buf_compute_meta sized for max_nodes ops
+        → ggml_context from buf_compute_meta (arena allocator)
+        → gf = ggml_new_graph_custom(ctx, max_nodes, false)
+
+## Step 2.5 — initialize_kv_cache()  (llama-context.cpp lines 174–179)
+
+    memory = new llama_kv_cache(model, F16, F16, offload_kqv=true, n_ctx_seq=2048, n_pad=1)
+
+Inside the KV cache constructor:
+    cells.resize(2048)       → 2048 empty slots
+    For layer 0:
+        k = ggml_new_tensor_2d(ctx, F16, 128, 2048)   shape [n_embd, kv_size]
+        v = ggml_new_tensor_2d(ctx, F16, 128, 2048)
+    ggml_backend_alloc_ctx_tensors_from_buft(ctx, CUDA_buft)
+        → one GPU buffer: 128 * 2048 * 2 * 2 = 1 MiB (K + V, F16)
+    ggml_backend_buffer_clear(buf, 0)   → zero-init to prevent NaN attention
+    layers[0] = { k, v }   → pointers into GPU buffer
+
+## Step 2.6 — reserve_scheduler()  (llama-context.cpp lines 193–219)
+
+Build worst-case graph: n_tokens=512 tokens, full KV cache (n_kv=2048).
+    dummy.ubatch_reserve(512/1, 1) → 512-token ubatch with zeroed content
+    memory->init_full() → mctx with n_kv = 2048 (all slots "in use" for sizing)
+    gparams = make_graph_params(ubatch, mctx)
+    gf = model.build_graph(gparams)   → builds the full 512-token graph DAG
+    ggml_backend_sched_reserve(sched, gf)
+        → scheduler measures: needs ~X MB GPU scratch for 512-token attention
+        → pre-allocates that scratch buffer on GPU
+        → logs: "CUDA0 compute buffer size = Y MiB"
+
+State after Phase 2:
+    backend_ptrs: [CUDA, CPU]
+    sched: with pre-sized GPU scratch buffer
+    memory: 1 MiB GPU buffer, 2048 empty F16 slots
+    gf_res: graph result container, pre-allocated
+
+
+================================================================================
+# PHASE 3: TOKENIZATION
+
+## Step 3.1 — Read user input  (cli.cpp lines 92–99)
+
+    std::string prompt;
+    std::getline(std::cin, prompt);
+    // prompt = "The capital of France is"
+
+## Step 3.2 — Tokenize  (cli.cpp lines 101–109)
+
+    std::vector<llama_token> tokens(prompt.size() + 32);
+    int n = vocab.tokenize(prompt.c_str(), prompt.size(),
+                            tokens.data(), tokens.size(),
+                            /*add_special=*/true, /*parse_special=*/true);
+    tokens.resize(n);
+    // Example: tokens = [1, 450, 7483, 310, 3444, 338]
+    //                    BOS "The" "capital" "of" "France" "is"
+
+llama_vocab::tokenize():
+    Splits the input string into subword tokens using the loaded BPE/SentencePiece
+    tokenizer. For demonstration: 6 tokens including BOS.
+
+State after Phase 3:
+    tokens: vector of 6 llama_token (int32_t) values
+
+
+================================================================================
+# PHASE 4: PREFILL
+
+## Step 4.1 — Create batch for prompt  (cli.cpp lines 18–21, generate() function)
+
+    llama_batch batch = make_batch(tokens.data(), (int32_t)tokens.size());
+    // batch = { n_tokens=6, token=&tokens[0], pos=null, seq_id=null, ... }
+
+make_batch is a local helper:
+    return { n, tokens, nullptr, nullptr, nullptr, nullptr };
+All null fields will be auto-generated by init().
+
+## Step 4.2 — ctx.decode(batch) → run_batch(batch)  (llama-context.cpp lines 376–462)
+
+### Sub-step 4.2.1 — Batch validation  (balloc->init)
+
+    balloc->init(batch, vocab, memory, n_seq_max=1, output_all=false)
+
+    Token validation: each token in [0, n_vocab) — checked.
+    Auto-generate n_seq_id: [1, 1, 1, 1, 1, 1]
+    Auto-generate seq_id:   [[0],[0],[0],[0],[0],[0]]
+    Auto-generate pos:
+        memory->seq_pos_max(0) = -1 (cache empty)
+        p0[0] = 0
+        pos = [0, 1, 2, 3, 4, 5]
+    Auto-generate logits:
+        output_all=false → output[5] = 1 (last token only)
+        output = [0, 0, 0, 0, 0, 1]
+
+    Continuity check: cache empty → skip (no cached position to compare against).
+
+    n_outputs = 1 (only token 5 needs logits).
+    seq_pos[0] = {0, 1, 2, 3, 4, 5}.
+
+### Sub-step 4.2.2 — Output buffer allocation  (alloc_output_buffer)
+
+    n_out = 6 (all tokens produce logits in this implementation)
+    need = 6 * n_vocab * 4 bytes
+    Allocate CPU buffer, logits.data points into it.
+
+### Sub-step 4.2.3 — KV slot allocation  (memory->init_batch)
+
+    balloc.split_reset()
+    Loop:
+        ubatch = balloc.split_simple(n_ubatch=512)
+        → n_tokens=6: all 6 fit in one microbatch
+        ubatches = [ubatch_0]  (one microbatch: 6 tokens)
+
+    prepare(ubatches):
+        find_slot(ubatch_0): 6 empty slots found (cache is empty)
+            → sinfos[0].idxs = [0, 1, 2, 3, 4, 5]
+        apply_ubatch (speculative):
+            cells.pos_set(0, 0); cells.seq_add(0, 0)   ← slot 0 holds position 0 of seq 0
+            cells.pos_set(1, 1); cells.seq_add(1, 0)   ← slot 1 holds position 1 of seq 0
+            ... (repeat for all 6 tokens)
+            head = 6
+        cells.cp(idxs=[0..5]) → save slot state snapshot
+        Rollback: cells.set([0..5], snapshot) → cache restored to empty
+
+    Return: mctx with sinfos=[[0,1,2,3,4,5]], ubatches=[ubatch_0]
+
+### Sub-step 4.2.4 — Microbatch loop (one iteration, 6 tokens)
+
+    ubatch = mctx->get_ubatch()   → ubatch_0 (6 tokens)
+
+    mctx->apply():
+        apply_ubatch(sinfos[0], ubatch_0):
+            For each token i in 0..5:
+                cells.pos_set(i, i)        ← slot i gets position i
+                cells.seq_add(i, 0)        ← slot i belongs to sequence 0
+            head = 6                       ← cursor advanced
+        n_kv = get_n_kv():
+            used_max_p1() = 6
+            GGML_PAD(6, 256) = 256        ← round up to 256
+        n_kv = 256
+
+    build_graph(ubatch_0, mctx):
+        gf_res->reset()             ← fresh ggml context
+        ggml_backend_sched_reset()
+
+        model.build_graph(gparams):
+            build_transformer(model):
+                ── Embedding ──
+                tokens = ggml_new_tensor_1d(I32, 6)     ← input node
+                cur = ggml_get_rows(tok_embd, tokens)   → [128, 6]
+
+                kv_idxs = mctx->build_input_kv_idxs(ctx0, ubatch)  → I64 [6]
+                kq_mask = ggml_new_tensor_4d(F32, 256, 6, 1, 1)    ← input node
+                kq_scale = 1/sqrt(32) = 0.1768
+
+                ── Layer 0 ──
+                residual = cur                              [128, 6]
+                cur = ggml_rms_norm(cur, 1e-5)             [128, 6]
+                cur = ggml_mul(cur, layers[0].attn_norm)   [128, 6]
+
+                Q = ggml_mul_mat(wq, cur)     [128, 6] → reshape [32, 4, 6]
+                K = ggml_mul_mat(wk, cur)     [128, 6] → reshape [32, 4, 6]
+                V = ggml_mul_mat(wv, cur)     [128, 6] → reshape [32, 4, 6]
+
+                ← scatter K into cache: ggml_set_rows(k_cache, K_flat, kv_idxs)
+                ← scatter V into cache: ggml_set_rows(v_cache, V_flat, kv_idxs)
+
+                K_full = get_k(ctx0, 0)  → [32, 4, 256] view of k_cache
+                V_full = get_v(ctx0, 0)  → [32, 4, 256] view of v_cache
+
+                cur = build_attn_mha(Q, K_full, V_full, kq_mask, 0.1768, 0)
+                    [flash attention path]
+                    q/k/v permuted: [32, 6, 4], [32, 256, 4], [32, 256, 4]
+                    k,v cast to F16 (already F16 in cache)
+                    mask cast to F16
+                    cur = ggml_flash_attn_ext(q, k, v, mask_f16, 0.1768, 0, 0)
+                    cur reshape → [128, 6]
+
+                cur = ggml_mul_mat(wo, cur)   ← output projection   [128, 6]
+                cur = ggml_add(cur, residual) ← attention residual   [128, 6]
+
+                residual = cur
+                cur = ggml_rms_norm(cur, 1e-5)
+                cur = ggml_mul(cur, layers[0].ffn_norm)
+
+                gate = ggml_silu(ggml_mul_mat(ffn_gate, cur))  [512, 6]
+                up   = ggml_mul_mat(ffn_up, cur)               [512, 6]
+                cur  = ggml_mul_mat(ffn_down, ggml_mul(gate, up)) [128, 6]
+                cur  = ggml_add(cur, residual)
+
+                ── Final norm + logits ──
+                cur = ggml_rms_norm(cur, 1e-5)
+                cur = ggml_mul(cur, output_norm)               [128, 6]
+                cur = ggml_mul_mat(output, cur)                [n_vocab, 6]
+                res->t_logits = cur
+
+            set_outputs(): ggml_set_output(t_logits)
+
+        ggml_backend_sched_alloc_graph(sched, gf):
+            All ops assigned to GPU (weights and K/V on GPU).
+            GPU scratch buffer used for intermediates.
+            kq_mask, kv_idxs, tokens kept on CPU (ggml_set_input).
+
+        gf_res->set_inputs(&ubatch_0, mctx, causal_attn=true):
+            Write token IDs: [1, 450, 7483, 310, 3444, 338] → tokens tensor
+            Write slot indices: [0, 1, 2, 3, 4, 5] → kv_idxs tensor
+            Write kq_mask (causal, 6×256 entries):
+                mask[i,j]:
+                    j in [0..5]: cells.seq_has(j, 0)=true, cells.pos_get(j)<=pos_i
+                    j in [6..255]: cells.is_empty(j)=true → -inf
+                Example row for token 5 (pos=5):
+                    j=0: !empty AND seq_has(0,0) AND pos_get(0)=0 <=5 → 0.0f (attend)
+                    j=1: 0.0f, j=2: 0.0f, j=3: 0.0f, j=4: 0.0f, j=5: 0.0f
+                    j=6..255: -inf (empty slots)
+                Example row for token 2 (pos=2):
+                    j=0: 0.0f, j=1: 0.0f, j=2: 0.0f
+                    j=3: cells.pos_get(3)=3 > 2 → -inf (future, blocked)
+                    j=4..255: -inf
+
+    execute_graph(gf, batched=true):
+        batched=true: n_threads_batch=8, threadpool_batch
+        set_n_threads(CUDA, 8); set_n_threads(CPU, 8)
+        ggml_backend_sched_graph_compute_async(sched, gf):
+            [GPU]:
+            H2D copy: tokens, kv_idxs, kq_mask → GPU memory
+            Embedding lookup: gather 6 rows from tok_embd → [128, 6] F32
+            Layer 0:
+              RMSNorm + scale → [128, 6]
+              Q = cur @ wq^T  → [128, 6], reshape [32, 4, 6]
+              K = cur @ wk^T  → scatter into k_cache at rows [0..5]
+              V = cur @ wv^T  → scatter into v_cache at rows [0..5]
+              Flash attention over K_cache[0..255], V_cache[0..255]:
+                  Actual data only in rows 0..5; rows 6..255 blocked by -inf mask.
+                  → attention output [128, 6]
+              O = attn @ wo^T → [128, 6]
+              Residual add     → [128, 6]
+              FFN: RMSNorm + SwiGLU + Wdown → [128, 6]
+              Residual add     → [128, 6]
+            Final RMSNorm → [128, 6]
+            Logit proj: cur @ output^T → [n_vocab, 6]
+            → t_logits on GPU: [n_vocab, 6] F32
+
+    Logit copy:
+        ggml_backend_tensor_get_async(GPU, t_logits, logits.data, 0, 6*n_vocab*4)
+        DMA: GPU VRAM → host buf_output (non-blocking)
+    out_row = 6
+
+    mctx->next(): i_cur++ = 1, return false (only 1 microbatch) → loop ends.
+
+    output_ids[i] = i for all i (identity mapping).
+
+State after Phase 4:
+    KV cache: slots 0..5 occupied (positions 0..5, sequence 0)
+    head = 6
+    logits.data[5 * n_vocab .. 6*n_vocab - 1] = distribution over next token
+
+
+================================================================================
+# PHASE 5: SAMPLING (greedy)
+
+## Step 5.1 — Extract logits for last prompt token  (generate() in cli.cpp lines 29–37)
+
+    const float * logits = ctx.get_logits();
+    // get_logits returns logits.data
+    // synchronize() is called implicitly if not already done
+
+    llama_token next = 0;
+    float best = logits[0];
+    for (uint32_t id = 1; id < vocab.n_tokens(); ++id) {
+        if (logits[id] > best) { best = logits[id]; next = id; }
+    }
+    // Greedy: next = argmax over n_vocab logits
+    // For a well-trained model on "The capital of France is":
+    //   next = token_id_for_"Paris" (let's say ID 3681)
+
+    Note: In this runtime ctx.get_logits() returns all n_tokens logit rows.
+    get_logits() returns logits.data (base pointer).
+    The logits for the last token (position 5) are at offset 5*n_vocab.
+    A more precise extraction: ctx.get_logits_ith(5) = logits.data + 5*n_vocab.
+    The generate() function in cli.cpp uses get_logits() directly and reads
+    the first n_vocab values — this works IF the model produces logits for
+    token 0 and the logit buffer layout is [n_tokens rows of n_vocab values],
+    with the last row being the "is" token's prediction.
+
+    A fully correct implementation uses: logits.data + (n_tokens-1)*n_vocab.
+
+
+================================================================================
+# PHASE 6: AUTOREGRESSIVE DECODE
+
+## Step 6.1 — Decode loop  (generate() lines 28–52)
+
+For each generated token (up to max_new_tokens=128):
+
+    if (next == vocab.token_eos()) break;
+
+    // Decode the token to text
+    char piece[256];
+    int nc = vocab.token_to_piece(next, piece, sizeof(piece), 0, true);
+    fwrite(piece, 1, nc, stdout);  // "Paris"
+
+    // Create single-token batch
+    llama_batch next_batch = make_batch(&next, 1);
+    // { n_tokens=1, token=&next, pos=null, ... }
+
+    ctx.decode(next_batch)  → run_batch
+
+### Inside run_batch for the decode step (token "Paris", ID=3681):
+
+balloc->init(next_batch, vocab, memory, 1, false):
+    n_tokens = 1
+    Auto-generate n_seq_id: [1]
+    Auto-generate seq_id:   [[0]]
+    Auto-generate pos:
+        memory->seq_pos_max(0) = 5 (last cached position)
+        p0[0] = 5 + 1 = 6
+        pos = [6]
+    Auto-generate logits: output[0] = 1 (last = only token)
+
+    Continuity check:
+        seq_pos_min(0) = 6, memory->seq_pos_max(0) = 5
+        6 == 5 + 1 ✓ — perfectly continuous.
+
+init_batch(*balloc, n_ubatch=512):
+    split_simple(512) → ubatch {n_tokens=1, token=[3681], pos=[6], seq_id=[[0]], output=[1]}
+    prepare():
+        find_slot(): head=6, slot 6 is_empty=true → sinfos[0].idxs = [6]
+        speculative apply → rollback
+    mctx: sinfos=[[6]], ubatches=[single_token_ubatch]
+
+mctx->apply():
+    apply_ubatch(sinfo={6}, ubatch):
+        cells.pos_set(6, 6); cells.seq_add(6, 0)
+        head = 7
+    n_kv = get_n_kv():
+        used_max_p1() = 7
+        GGML_PAD(7, 256) = 256  ← shape unchanged from prefill!
+    n_kv = 256
+
+build_graph(single_token_ubatch, mctx):
+    build_transformer:
+        tokens = I32 [1]      ← just "Paris"
+        kv_idxs = I64 [1]    ← [6]
+        kq_mask = F32 [256, 1] ← mask for 1 query against 256 cache slots
+
+        Layer 0:
+            Q = [32, 4, 1]    ← single token's queries
+            K = cur @ wk      ← K for "Paris", written to slot 6
+            V = cur @ wv      ← V for "Paris", written to slot 6
+            K_full = [32, 4, 256]   ← full cache view, 7 occupied slots
+            V_full = [32, 4, 256]
+
+            kq_mask for token 6 (pos=6):
+                j=0..6: 0.0f (attend: occupied, seq 0, pos ≤ 6)
+                j=7..255: -inf (empty)
+                → attention sees 7 tokens (positions 0..6)
+
+        Logits = [n_vocab, 1]  ← distribution over next token after "Paris"
+
+execute_graph(gf, batched=false):
+    batched=false: n_threads=8, threadpool (decode threadpool)
+    GPU: 1-token forward pass with 7 visible KV slots.
+
+Logit copy → logits.data[0..n_vocab-1]
+output_ids[0] = 0.
+
+## Step 6.2 — Sample next token
+
+    const float * logits = ctx.get_logits();
+    next = argmax(logits[0..n_vocab-1])
+    // Might be "." or "\n" or another word.
+
+## Step 6.3 — Continue until EOS
+
+The decode loop repeats. Each step:
+  - KV cache grows by 1 slot (head advances by 1).
+  - n_kv stays at 256 until > 256 slots are occupied, then jumps to 512.
+  - Graph shape stays constant for 256 decode steps → scheduler reuses buffers.
+  - The attention window grows each step (more attended tokens).
+
+
+================================================================================
+# PHASE 7: CLEANUP
+
+    delete model;        — frees ctxs_bufs (ggml_context + GPU weight buffer)
+    llama_backend_free() — releases quantization tables, ggml global state
+
+llama_context ctx goes out of scope:
+    ~llama_context() [defaulted]:
+        gf_res destructor → free ggml_context, ggml_cgraph
+        sched destructor  → free scheduler + scratch buffers
+        memory destructor → free KV cache GPU buffer
+        backends destructor → destroy GPU and CPU backend handles
+        buf_output destructor → free host logit buffer
+
+
+================================================================================
+# COMPLETE CALL SEQUENCE (COLLAPSED)
+
+llama_backend_init()
+llama_model_load_from_file(path, params)
+    llama_model_loader(path)             → parse GGUF
+    llama_model_create(ml, params)       → new llama_model_tiny
+    load_hparams(ml)                     → read n_embd, n_layer, etc.
+    load_vocab(ml)                       → read token strings
+    load_tensors(ml)                     → register + allocate + H2D copy
+
+llama_context(model, params)
+    initialize_backends()                → discover GPU+CPU
+    initialize_scheduler()               → ggml_backend_sched_new
+    initialize_kv_cache()               → new llama_kv_cache (F16 GPU tensors)
+    reserve_scheduler()                 → worst-case graph + sched_reserve
+
+vocab.tokenize(prompt)                  → integer token IDs
+
+ctx.decode(prompt_batch)                → run_batch
+    balloc->init()                      → validate, fill nulls, check continuity
+    alloc_output_buffer()               → host float buffer for logits
+    memory->init_batch(*balloc, n_ub)   → prepare() speculative slot allocation
+    do {
+        mctx->apply()                   → commit slots, compute n_kv
+        build_graph()
+            gf_res->reset()             → fresh ggml context
+            model.build_graph(gparams)  → virtual → build_transformer()
+                ggml op nodes: embedding, RMSNorm, Q/K/V proj, KV scatter,
+                               attention (flash), O proj, FFN, logits
+            sched_alloc_graph()         → assign ops to GPU, alloc scratch
+            gf_res->set_inputs()        → write tokens, slot indices, mask
+        execute_graph(gf, batched)
+            set_n_threads()
+            sched_graph_compute_async() → GPU kernel dispatch
+        tensor_get_async()              → DMA logits to host
+    } while (mctx->next())
+    output_ids[] mapping
+
+[loop:]
+get_logits_ith(last)                    → synchronize() + pointer into buf_output
+argmax(logits)                          → next token ID
+vocab.token_to_piece()                  → token string
+ctx.decode(single_token_batch)          → same pipeline, n_tokens=1
+
+delete model
+llama_backend_free()
+
+
+================================================================================
+# WHAT EACH FILE CONTRIBUTES
+
+llama.h             — llama_batch struct, llama_context_params, type aliases
+llama-model-loader  — GGUF parsing, weight tensor I/O
+llama-model         — base class: loading + dispatch
+models/tiny_model   — architecture: tensor catalogue + graph construction
+llama-batch         — batch validation, null-filling, microbatch splitting
+llama-kv-cells      — per-slot metadata: position, sequence membership
+llama-kv-cache      — K/V tensor storage, slot allocation, graph integration
+llama-graph         — compute graph builder: all ggml ops for forward pass
+llama-context       — coordinator: backends, scheduler, execution loop
+ggml (external)     — tensor primitives and compute kernels
+ggml-backend (ext.) — device-specific execution + buffer management
+
+
+================================================================================
+# INVARIANTS MAINTAINED THROUGHOUT
+
+1. KV cache continuity: new batch positions == last_cached_pos + 1 per sequence.
+2. n_kv padded to 256: graph shape is constant across 256 decode steps.
+3. Slot assignments made for ALL microbatches before ANY executes (prepare()).
+4. Input tensors on host: writable by CPU before graph dispatch.
+5. Output tensor marked: logit data survives past scratch reuse.
+6. Attention mask causal: token i only attends to positions 0..i in its sequence.
+7. head cursor advances after each apply: find_slot starts after last allocation.
+
+
+================================================================================
+# WHAT THE RUNTIME DOES NOT DO
+
+1. No temperature / top-k / top-p sampling. Only greedy argmax in cli.cpp.
+2. No beam search. Single sequence only.
+3. No dynamic context extension (RoPE NTK, YaRN).
+4. No speculative decoding (draft model + verification).
+5. No streaming output between prefill microbatches.
+6. No KV cache quantization (Q8, NF4 for cache entries).
+7. No multi-GPU tensor parallelism.
+8. No CUDA graph capture (though n_kv padding makes it possible to add).
+
+
+================================================================================
+# END-OF-FILE SUMMARY
+
+## Core Concepts Demonstrated End-to-End
+1. GGUF loading: two-phase (register then load), shape-verified, one GPU buffer.
+2. Context construction: 4-phase; reservation is the latency-critical setup step.
+3. Prefill: all prompt tokens in one pass; KV cache fills positions 0..N.
+4. Decode: 1 token per step; attends over growing KV cache; n_kv stays padded.
+5. Causal mask: controls exactly which cached tokens each query sees.
+6. Microbatch loop: ALL slots reserved upfront, committed just before execution.
+7. Async logit copy: DMA overlaps with next microbatch preparation.
+
+## Critical Path for One Decode Step
+    run_batch                 5  μs  (validation, slot allocation)
+    build_graph               2  μs  (ggml node construction)
+    sched_alloc_graph         1  μs  (uses pre-reserved scratch)
+    set_inputs                1  μs  (memcpy token IDs, mask)
+    GPU execution            ~0.5 ms (dominant cost for small models)
+    tensor_get_async         ~0.1 ms (DMA, overlapped)
+    argmax (CPU)              0.5 ms (32000 floats)
+
+## Suggested Reading Order for Deep Understanding
+    01_tiny_model  → the forward pass formula
+    02_model_loader → weight loading mechanics
+    03_model       → base class orchestration
+    07_graph       → how the formula becomes ggml ops
+    05_kv_cells    → slot metadata internals
+    06_kv_cache    → slot allocation and graph integration
+    04_batch       → batch validation and microbatch splitting
+    08_context     → execution coordinator
+    09_backend     → ggml scheduler and device execution
+    10_this_file   → how it all fits together

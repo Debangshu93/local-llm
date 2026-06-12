@@ -1,0 +1,515 @@
+================================================================================
+TOPIC: Backend Execution Path
+COVERS: ggml_backend_sched lifecycle, device assignment, graph compute,
+        memory management, CPU/GPU interaction
+SOURCE LINES: llama-context.cpp:103–219, 477–530; ggml-backend.h (API surface)
+================================================================================
+
+# FILE OVERVIEW
+
+## Purpose
+
+This document explains how ggml (the tensor library underlying this runtime)
+takes a compute graph (a DAG of op descriptors) and executes it on available
+hardware — CPU, CUDA GPU, Metal GPU, or any registered backend.
+
+The execution path is not in a single source file. It spans:
+  - llama-context.cpp: backend discovery, scheduler creation, reservation
+  - ggml-backend.h: the C API for backend and scheduler operations
+  - ggml.h: tensor and graph primitives
+  - ggml-backend implementations (CUDA, CPU, Metal) — not in this repo
+
+## Architectural Context
+
+    ggml compute graph (gf)
+        ↓ ggml_backend_sched_alloc_graph(sched, gf)
+    Each op node assigned to a backend
+    Intermediate tensor buffers allocated on assigned device
+        ↓ gf_res->set_inputs(ubatch, mctx)
+    Input tensors written (host-accessible)
+        ↓ ggml_backend_sched_graph_compute_async(sched, gf)
+    Ops dispatched to CPU and/or GPU backends
+        ↓ ggml_backend_tensor_get_async(be, t_logits, host_buf, ...)
+    Logit values transferred to host
+        ↓ synchronize()
+    Transfer complete; host can read logits
+
+## What Is a ggml Backend?
+
+A ggml backend is a plugin that provides:
+  1. A buffer type (ggml_backend_buffer_type_t): allocate/free device memory.
+  2. Op execution (ggml_backend_graph_compute): run a sub-graph of ops.
+  3. Tensor I/O (ggml_backend_tensor_set/get): transfer data to/from device.
+
+The CPU backend is always available. GPU backends (CUDA, Metal, Vulkan, SYCL)
+are optional plugins discovered via the ggml backend registry at runtime.
+
+
+================================================================================
+# COMPONENT: ggml Backend Registry
+
+## Discovery (llama-context.cpp lines 104–132)
+
+    ggml_backend_dev_count()         — number of registered devices
+    ggml_backend_dev_get(i)          — get device handle i
+    ggml_backend_dev_type(dev)       — CPU vs. GPU vs. ACCEL
+    ggml_backend_dev_name(dev)       — human-readable name ("CUDA0", "Apple Metal")
+    ggml_backend_dev_init(dev, cfg)  — initialize backend for this device
+
+At program start, ggml loads all available backend plugins and registers them.
+Typical order:
+    index 0: CUDA device 0 (if available)
+    index 1: CUDA device 1 (if multiple GPUs)
+    index n: CPU
+
+llama_context::initialize_backends() iterates in this order, initializing GPU
+backends first (they get preference in the scheduler).
+
+## Backend Handles vs. Device Handles
+
+    ggml_backend_dev_t  — registered device descriptor (static, from ggml registry)
+    ggml_backend_t      — initialized backend instance (active, can run ops)
+
+A device can exist without an active backend (before init). The context
+initializes exactly one backend per device.
+
+## Buffer Types (ggml_backend_buffer_type_t)
+
+Each backend provides a default buffer type representing where its tensors live:
+  - CPU backend: system RAM (mmap-able, directly addressable)
+  - CUDA backend: CUDA device memory (requires cudaMemcpy to read)
+  - Metal backend: Metal buffer (requires MTLBuffer blit to read)
+
+Buffer types are passed to allocation functions:
+    ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft)
+    → allocates one buffer on the specified device for all tensors in ctx
+
+Buffer type determines which backend can efficiently operate on a tensor.
+The scheduler uses buffer types to decide op assignment.
+
+
+================================================================================
+# COMPONENT: ggml Backend Scheduler
+
+## Purpose
+
+The scheduler (ggml_backend_sched) coordinates multiple backends to execute
+one graph. It:
+  1. Assigns each graph op to a backend.
+  2. Allocates scratch buffers for intermediate tensors on the assigned device.
+  3. Inserts data copy nodes (CPU↔GPU) at backend boundaries.
+  4. Dispatches sub-graphs to each backend in dependency order.
+
+## Creation (llama-context.cpp lines 149–156)
+
+    sched = ggml_backend_sched_new(
+        backend_ptrs.data(),    // ordered list: GPU first, CPU last
+        backend_buft.data(),    // corresponding buffer types
+        backend_ptrs.size(),    // count
+        graph_max_nodes(),      // pre-size internal arrays
+        parallel=false,         // sequential (not tensor-parallel)
+        op_offload=true         // allow offloading to non-CPU backends
+    )
+
+PARAMETER NOTES:
+    parallel=false: sequential execution across backends. The graph is split
+        at device boundaries; each backend runs its sub-graph, then the next.
+    op_offload=true: ops that have GPU implementations run on GPU even if their
+        inputs happen to be in CPU memory (the scheduler inserts a copy).
+    graph_max_nodes: sizes scheduler's internal node arrays. Affects heap
+        allocation only — not correctness.
+
+## Reservation (llama-context.cpp lines 193–219)
+
+    ggml_backend_sched_reserve(sched, worst_case_graph)
+
+The scheduler analyzes the graph, computes the maximum scratch buffer needed
+for each backend, and pre-allocates those buffers. Key behaviors:
+  - The scratch buffer holds all intermediate (non-input, non-output) tensors
+    produced and consumed within one graph execution.
+  - Reservation is permanent: the buffers are not freed between decode steps.
+  - Multiple calls to reserve() are allowed (e.g., if the graph changes shape),
+    but each may cause a reallocation.
+
+WHY WORST CASE: The scratch buffer must be large enough for the largest graph
+that will ever be run. Using n_ubatch tokens (max microbatch size) and a full
+KV cache (n_kv = kv_size) produces the largest possible attention intermediate.
+
+## Op Assignment (during alloc_graph)
+
+    ggml_backend_sched_alloc_graph(sched, gf)
+
+For each op node in topological order:
+  1. Determine which backend can run this op type.
+  2. Prefer the backend that already holds the op's weights (to avoid copies).
+  3. If inputs are on different devices: insert ggml_cpy nodes (copy ops).
+  4. Allocate scratch memory for the op's output tensor on the assigned device.
+
+WEIGHT AFFINITY:
+When the K/V cache tensors are on GPU (offload_kqv=true), the scheduler
+assigns attention ops to the GPU backend because their inputs (K, V) are there.
+The model weight tensors (wq, wk, etc.) are also on GPU (n_gpu_layers=-1),
+so projection matmuls also run on GPU. The entire forward pass ends up on GPU.
+
+COPY NODE INSERTION:
+Input tensors (tokens, kv_idxs, kq_mask) are on CPU (ggml_set_input ensures
+this). The scheduler inserts GPU→CPU copy nodes only where needed. In practice,
+the copy nodes transfer these inputs to GPU at the start of each compute step.
+
+## Execution (llama-context.cpp line 529)
+
+    ggml_backend_sched_graph_compute_async(sched, gf)
+
+Dispatches the scheduled graph. "Async" means:
+  - For CPU backends: blocks until all CPU ops complete.
+  - For GPU backends: enqueues ops to the GPU command queue and returns
+    without waiting. The GPU runs asynchronously. synchronize() waits.
+
+Internally, the scheduler:
+  1. Iterates backends in priority order.
+  2. For each backend, extracts its sub-graph (ops assigned to it).
+  3. Calls backend->graph_compute(sub_graph).
+  4. The backend executes its ops (CPU: BLAS/AVX; GPU: CUDA kernels, etc.)
+
+## Synchronization (llama-context.cpp line 226)
+
+    ggml_backend_sched_synchronize(sched.get())
+
+Waits for all async GPU operations to complete. Must be called before reading
+GPU-produced data on the CPU. get_logits_ith() calls this implicitly through
+synchronize() when the logit buffer is on GPU.
+
+In this runtime, logits are copied to a CPU buffer with tensor_get_async,
+so synchronize() is needed to ensure the copy is complete.
+
+
+================================================================================
+# COMPONENT: Memory Model
+
+## Four Memory Regions
+
+1. MODEL WEIGHTS (ggml_backend_buffer, usage=WEIGHTS)
+   - Allocated once during model load.
+   - Lives for the model's lifetime.
+   - On GPU if n_gpu_layers != 0 and a GPU is available.
+   - All weight tensor (wq, wk, ...) pointers point here.
+
+2. KV CACHE (ggml_backend_buffer, per-device)
+   - Allocated once during llama_context construction.
+   - Lives for the context's lifetime.
+   - On GPU if offload_kqv=true.
+   - F16 K/V tensors point here.
+
+3. COMPUTE SCRATCH (ggml_backend_sched internal)
+   - Pre-allocated during reserve_scheduler().
+   - Reused for every decode step (no alloc/free at decode time).
+   - Per-backend: each backend has its own scratch region.
+   - Holds: QK^T intermediates, FFN intermediates, layer outputs.
+
+4. OUTPUT BUFFER (CPU, in alloc_output_buffer)
+   - Allocated lazily; grows if needed.
+   - Always CPU (host-accessible for user code).
+   - Holds: n_out × n_vocab float32 logit values.
+   - Size: for n_ubatch=512, n_vocab=32000: 512 × 32000 × 4 = 64 MiB.
+
+## Tensor Ownership and Lifetime
+
+    Model tensors (weights):   lifetime = model lifetime
+    KV tensors (K/V cache):    lifetime = context lifetime
+    Graph input tensors:       lifetime = one reset() cycle
+                                (owned by ctx_compute arena in gf_res)
+    Intermediate tensors:      lifetime = one compute step
+                                (in scheduler's scratch buffer)
+    Output tensor (t_logits):  lifetime = one compute step;
+                                data copied to buf_output before scratch reuse
+
+## No-Allocation Inference
+
+After construction and reserve_scheduler(), a decode step does NOT call malloc:
+  - gf_res->reset(): memset of buf_compute_meta (no malloc, fixed size).
+  - ggml_backend_sched_reset(): clears internal assignment tables (no malloc).
+  - ggml_backend_sched_alloc_graph(): uses pre-reserved scratch (no malloc).
+  - Log messages: small, don't count.
+
+This is critical for latency: malloc can be slow and non-deterministic.
+Real-time applications (voice assistants, game AI) require bounded decode time.
+
+
+================================================================================
+# COMPONENT: CPU Execution Path
+
+## Thread Management
+
+The CPU backend supports multiple threads via an internal threadpool or
+ggml's own scheduler. Thread count is set per-execution:
+
+    ggml_backend_set_n_threads(backend_cpu, n_threads)
+    set_tp(backend_cpu, threadpool)
+
+At execute_graph() time:
+  - batched=true  → n_threads_batch, threadpool_batch  (prefill)
+  - batched=false → n_threads, threadpool              (decode)
+
+## CPU Op Implementation
+
+For each op (mul_mat, rms_norm, add, etc.), the CPU backend selects the best
+implementation based on compile-time feature detection:
+  - AVX512: 16 float32 per cycle
+  - AVX2:   8 float32 per cycle
+  - NEON:   4 float32 per cycle (ARM)
+
+For quantized types (Q4_0, Q8_0, etc.) the CPU backend has specialized
+dequantize-and-multiply routines that avoid full dequantization.
+(Not used in this runtime — weights are F32 or F16.)
+
+## BLAS Integration
+
+If compiled with OpenBLAS or BLIS, large matrix multiplications (n_embd × n_tokens
+for the projection matrices) are dispatched to BLAS, which uses highly optimized
+LAPACK-level routines. For a 4096×4096 matmul, BLAS can be 10-100× faster
+than naive ggml on CPU.
+
+
+================================================================================
+# COMPONENT: GPU Execution Path (when available)
+
+## Data Placement
+
+With offload_kqv=true and n_gpu_layers=-1 (all to GPU):
+  - All weight tensors in GPU VRAM (set at model load time).
+  - K and V cache tensors in GPU VRAM (set at kv_cache construction).
+  - Input tensors (tokens, kv_idxs, kq_mask) in CPU RAM (ggml_set_input).
+  - Intermediate tensors (Q, K_new, attention output, FFN outputs) in GPU RAM.
+  - Output tensor (t_logits) initially in GPU RAM; copied to CPU buf_output.
+
+## Kernel Dispatch
+
+For CUDA (the primary GPU backend):
+  - ggml_mul_mat → cuBLAS or custom CUDA kernel depending on dtype and shape.
+  - ggml_rms_norm → custom CUDA kernel (elementwise, fused with division).
+  - ggml_flash_attn_ext → flash attention kernel (FlashAttention-2 algorithm).
+  - ggml_set_rows → CUDA scatter kernel (writes K/V into cache slots).
+
+## Host↔Device Transfers
+
+Initiated by set_inputs() before each execution:
+  - ggml_backend_tensor_set(t_tokens, token_data, 0, n_bytes)
+    → for CPU: direct write to host buffer (already accessible).
+    → for GPU: cudaMemcpyAsync(device_ptr, host_ptr, n_bytes, H2D).
+
+Logit copy after execution:
+  - ggml_backend_tensor_get_async(be, t_logits, host_ptr, 0, n_bytes)
+    → for GPU: cudaMemcpyAsync(host_ptr, device_ptr, n_bytes, D2H).
+    Non-blocking — overlap with CPU work or next microbatch preparation.
+
+## Flash Attention on GPU
+
+Flash attention (ggml_flash_attn_ext) is the most important GPU optimization:
+  - Fused kernel over Q·K^T → softmax → ·V without materializing the score matrix.
+  - O(n_tokens) GPU memory for the attention intermediate (vs. O(n_tokens × n_kv)).
+  - Achieves near-theoretical memory bandwidth utilization.
+  - Required for long contexts (n_kv > ~4096) on GPU without OOM.
+
+For n_kv=4096, n_tokens=512, n_head=32, F16:
+  - Score matrix without FA: 512 × 4096 × 32 × 2 = 128 MiB per layer.
+  - With FA: no score matrix materialized, ~4 MiB working set.
+
+## CUDA Graph Capture (advanced, not in this runtime)
+
+Some production deployments capture the CUDA graph after the first execution
+and replay it for subsequent identical-shape steps. The n_kv padding to 256
+in get_n_kv() enables this: the graph shape stays constant across 256 decode
+steps, making it safe to replay without capture invalidation.
+This runtime does not implement CUDA graph capture (ggml_backend_sched handles
+it separately and it's optional), but the n_kv padding is in place as a
+prerequisite.
+
+
+================================================================================
+# COMPONENT: Backend-Agnostic Tensor Operations
+
+## ggml_backend_tensor_set / get
+
+    void ggml_backend_tensor_set(ggml_tensor * t, const void * data, size_t offset, size_t size)
+    void ggml_backend_tensor_get(ggml_tensor * t, void * data, size_t offset, size_t size)
+
+Synchronous (blocking) host↔device transfer. Used in model loading to write
+weight data. Not used during inference (tensor_set_async / get_async used instead).
+
+## ggml_backend_tensor_set_async / get_async
+
+    void ggml_backend_tensor_set_async(backend, tensor, data, offset, size)
+    void ggml_backend_tensor_get_async(backend, tensor, data, offset, size)
+
+Non-blocking. The transfer is enqueued in the backend's command queue.
+synchronize() must be called before the data is read on the host.
+
+Used in run_batch for logit copy:
+    ggml_backend_tensor_get_async(be, t_logits, out_ptr, 0, n_bytes)
+    (Then synchronize() on the next call or at get_logits_ith time.)
+
+## ggml_backend_buffer_is_host
+
+    bool ggml_backend_buffer_is_host(ggml_backend_buffer_t buf)
+
+Returns true if the buffer is directly accessible via pointer on the host.
+CPU buffers: true. GPU buffers: false.
+Used in set_input_kv_idxs to assert that the input tensor is on host
+(required for writing slot indices by pointer before graph execution).
+
+
+================================================================================
+# COMPONENT: ggml Graph Primitives
+
+## ggml_context (graph arena)
+
+Not to be confused with llama_context. ggml_context is a slab allocator:
+  - Initialized with a fixed-size byte buffer (buf_compute_meta).
+  - All tensor descriptors and graph nodes are suballocated from it.
+  - No per-tensor malloc. O(1) allocation (bump pointer).
+  - Freed in bulk by ggml_free() (RAII in ggml_context_ptr).
+
+## ggml_cgraph (compute graph)
+
+    struct ggml_cgraph {
+        int n_nodes;
+        struct ggml_tensor ** nodes;  // ops in topological order
+        int n_leafs;
+        struct ggml_tensor ** leafs;  // inputs and weights (no computation)
+    };
+
+ggml_new_graph_custom(ctx, max_nodes, grads=false):
+  - Allocates the node array in the ggml_context arena.
+  - max_nodes = upper bound. The array doesn't grow after creation.
+
+ggml_build_forward_expand(gf, tensor):
+  - Traces backward from tensor through all dependencies.
+  - Adds all unvisited dependency nodes to gf->nodes.
+  - Adds weight tensors (inputs with no op) to gf->leafs.
+
+## ggml_set_input / ggml_set_output
+
+ggml_set_input(t):  flag tensor t as an input.
+  - The scheduler allocates t's buffer on host (not device scratch).
+  - Data can be written via tensor_set before each execution.
+
+ggml_set_output(t): flag tensor t as an output.
+  - The scheduler does not free t's buffer between steps.
+  - Data remains readable after graph execution.
+  - Called for t_logits in set_outputs().
+
+Without ggml_set_output on t_logits, the scheduler might place t_logits
+in scratch memory (overwritten on the next graph node) or leave it on GPU
+without copying.
+
+
+================================================================================
+# DATA FLOW: Complete Execution Path for One Microbatch
+
+1. SLOT ASSIGNMENT (CPU, before build_graph)
+   mctx->apply():
+     cells.pos_set() + cells.seq_add() for each token
+     head cursor advanced
+
+2. GRAPH BUILD (CPU)
+   gf_res->reset():
+     buf_compute_meta zeroe'd
+     new ggml_context from buf_compute_meta
+     new ggml_cgraph
+   model.build_graph(gparams):
+     ggml op nodes added to gf (no compute)
+     input nodes: tokens I32 [n_tokens], kv_idxs I64 [n_tokens], kq_mask F32 [n_kv, n_tokens]
+     weight references: model.tok_embd, layers[il].wq, ...
+     cache references: layers[il].k, layers[il].v (via get_k/get_v views)
+
+3. SCHEDULER ASSIGNMENT (CPU)
+   ggml_backend_sched_alloc_graph(sched, gf):
+     Each node: assigned to GPU if inputs on GPU + op supported, else CPU.
+     Intermediate tensors: allocated in GPU scratch buffer (or CPU).
+     Copy nodes inserted at boundaries.
+
+4. INPUT FILL (CPU)
+   gf_res->set_inputs(&ubatch, mctx):
+     tokens buffer: write ubatch->token[] (memcpy to host input tensor)
+     kv_idxs buffer: write sinfos[i_cur].idxs[] (I64, host)
+     kq_mask_f32 buffer: write 0.0f/-inf mask (F32, host)
+
+5. EXECUTION (CPU + GPU)
+   ggml_backend_sched_graph_compute_async(sched, gf):
+     [if GPU backend present]:
+       Copy input tensors to GPU: tokens, kv_idxs, kq_mask_f16
+       GPU: embedding lookup (ggml_get_rows → CUDA scatter)
+       GPU: per-layer: RMSNorm, Q/K/V proj, KV cache scatter, attention, FFN, residuals
+       GPU: final norm + logit projection
+     [CPU-only]:
+       Same ops executed on CPU with threading
+
+6. LOGIT COPY (async)
+   ggml_backend_tensor_get_async(GPU, t_logits, host_buf, 0, bytes):
+     DMA transfer from GPU VRAM to host buf_output
+
+7. NEXT MICROBATCH START (overlapped with DMA)
+   mctx->next() → i_cur++
+   Next iteration of the do-while loop in run_batch:
+     mctx->apply()       ← begins processing next microbatch
+     build_graph(...)    ← while DMA from step 6 completes in background
+
+8. SYNCHRONIZATION
+   synchronize() at get_logits_ith() time (or at end of batch):
+     Waits for all pending DMA transfers to complete.
+     After this point, logits.data[] contains valid values.
+
+
+================================================================================
+# SYSTEMS ANALYSIS
+
+SCHEDULER VS. MANUAL PLACEMENT:
+Alternative designs assign each op to a device explicitly in the graph builder
+(e.g., "run attention on GPU, run FFN on CPU"). The scheduler-based approach
+is more flexible: changing the device layout requires only changing backend
+priority, not editing graph code.
+
+SCRATCH BUFFER SHARING:
+All intermediate tensors for one graph execution share one scratch buffer
+(per backend). The scheduler computes the memory-optimal layout: tensor A
+can share memory with tensor B if B is not live when A is computed.
+This is essentially register allocation applied to GPU memory.
+Without this, each intermediate would need a separate malloc → fragmentation.
+
+COPY NODE OVERHEAD:
+When inputs cross device boundaries, the scheduler inserts copy nodes that
+transfer data. For this runtime (all weights on GPU, inputs on CPU):
+  - H2D copy: tokens, kv_idxs, kq_mask_f16 (~4 MB for 512 tokens)
+  - D2H copy: t_logits (~64 MB for 512 tokens × 32000 vocab)
+These are the main DMA bottlenecks. Flash attention eliminates one source of
+D2H pressure (the QK^T intermediate never leaves GPU).
+
+WHAT BREAKS WITHOUT THE SCHEDULER:
+  - Without reserve(): first decode step causes reallocation → latency spike.
+  - Without alloc_graph(): all intermediate tensors require separate malloc → OOM or fragmentation.
+  - Without set_input(): input tensors go to GPU scratch → not writable from CPU.
+  - Without set_output(): t_logits may be overwritten before tensor_get_async completes.
+
+
+================================================================================
+# END-OF-FILE SUMMARY
+
+## Core Concepts Taught
+1. ggml backend: plugin for device-specific buffer allocation and op execution.
+2. Backend scheduler: op assignment, scratch allocation, copy node insertion.
+3. reserve(): pre-allocates scratch to eliminate allocation during inference.
+4. Async execution: GPU runs asynchronously; synchronize() waits for completion.
+5. Memory regions: weights / KV cache / scratch / output — four separate lifetimes.
+6. Flash attention: the key GPU memory optimization — fused kernel, O(n_tokens) memory.
+7. Input tensors: kept on CPU (ggml_set_input) for host-writable access.
+8. Output tensors: marked (ggml_set_output) to prevent scratch reuse.
+
+## Critical Mechanisms
+    ggml_backend_sched_reserve()             — one-time scratch pre-allocation
+    ggml_backend_sched_alloc_graph()         — per-step op assignment
+    ggml_backend_sched_graph_compute_async() — dispatch to all backends
+    ggml_backend_tensor_get_async()          — non-blocking logit DMA
+    ggml_set_input / ggml_set_output         — memory placement contracts
+
+## Suggested Next File
+    docs/10_end_to_end_inference.txt — complete walkthrough from prompt text to generated token

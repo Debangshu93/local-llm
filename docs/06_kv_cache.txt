@@ -1,0 +1,794 @@
+================================================================================
+FILE: src/llama-kv-cache.h   (252 lines)
+FILE: src/llama-kv-cache.cpp (551 lines)
+================================================================================
+
+# FILE OVERVIEW
+
+## Purpose
+
+llama_kv_cache manages the persistent key-value store for transformer attention.
+Every token ever processed leaves a K vector and a V vector in the cache; on each
+new decode step, attention reads ALL cached K/V pairs without recomputing them.
+
+Responsibilities:
+  1. Tensor allocation — one K tensor and one V tensor per layer, on CPU or GPU.
+  2. Sequence management — seq_rm/seq_cp to evict or share cached contexts.
+  3. Slot allocation — find empty slots and assign tokens to them.
+  4. Graph integration — provide views and scatter ops for the compute graph.
+  5. Batch lifecycle — split the allocr's microbatches and prepare slot assignments.
+  6. Input tensor filling — populate kv_idxs and kq_mask before each execution.
+
+## Architectural Context
+
+    llama_context
+        owns llama_kv_cache * memory
+        ↓ decode step:
+    memory->init_batch(balloc, n_ubatch)
+        → split microbatches
+        → prepare() : speculative slot allocation for all microbatches
+        → returns llama_kv_cache_context (mctx)
+    mctx->apply()              — commit slot assignments for current microbatch
+    llama_context::build_graph(ubatch, mctx)
+        → model.build_graph(params with mctx)
+            → mctx->build_input_kv_idxs()  — allocate kv_idxs tensor node
+            → mctx->get_k/get_v(ctx, il)   — view existing cache tensors
+            → mctx->cpy_k/cpy_v(...)        — scatter new K/V into cache
+    gf_res->set_inputs(&ubatch, mctx)
+        → mctx->set_input_kv_idxs(dst, ubatch)  — write slot indices
+        → mctx->set_input_kq_mask(dst, ubatch)  — write attention mask
+    [execute graph]
+    mctx->next()               — advance to next microbatch
+
+## Dependencies
+
+### Included By
+    llama-context.h    — owns unique_ptr<llama_kv_cache> memory
+    llama-batch.h      — forward declaration (init_batch parameter)
+
+### Depends On
+    llama-batch.h      — llama_batch_allocr (init_batch), llama_ubatch
+    llama-graph.h      — llm_graph_result forward decl (not used directly)
+    llama-kv-cells.h   — llama_kv_cells cells (per-slot metadata)
+    llama-model.h      — model.hparams (n_embd, n_layer), model.hparams.no_alloc
+    llama-impl.h       — LLAMA_LOG_INFO/ERROR
+
+### Runtime Relationships
+    llama_kv_cache is created once per llama_context and lives for its duration.
+    llama_kv_cache_context is ephemeral: one per decode() call, destroyed after.
+    llama_kv_cells (embedded) tracks slot metadata for the same lifetime as cache.
+
+
+================================================================================
+# TYPES
+
+## struct llama_kv_cache::slot_info  (llama-kv-cache.h lines 58–64)
+
+    struct slot_info {
+        std::vector<uint32_t> idxs;  // cache slot index for each token
+        bool     empty() const { return idxs.empty(); }
+        size_t   size()  const { return idxs.size(); }
+        uint32_t head()  const { GGML_ASSERT(!idxs.empty()); return idxs[0]; }
+    };
+
+PURPOSE: The result of find_slot(ubatch): a list of cache slot indices,
+one per token. idxs[t] = which row in layers[il].k/v token t writes into.
+
+OWNERSHIP: Value type — copied and moved freely.
+
+LIFETIME: Created by find_slot(), moved into states[] during prepare(),
+moved into slot_info_vec_t sinfos[]. Passed to apply_ubatch and set_input_kv_idxs.
+
+MEMBER head(): returns idxs[0], used to update the ring-buffer cursor.
+
+
+## struct llama_kv_cache::kv_layer  (llama-kv-cache.h lines 156–159)
+
+    struct kv_layer {
+        ggml_tensor * k;
+        ggml_tensor * v;
+    };
+
+PURPOSE: Holds the K and V tensor pointers for one transformer layer.
+Both tensors have shape [n_embd, kv_size] where n_embd = head_dim * n_head.
+
+OWNERSHIP: Non-owning pointers into ggml_contexts stored in ctxs_bufs.
+The actual buffer memory is in the ggml_backend_buffers also in ctxs_bufs.
+
+
+## class llama_kv_cache  (llama-kv-cache.h lines 54–178)
+
+### Purpose
+Persistent K/V store. Survives across multiple decode() calls.
+
+### Ownership
+Owned by llama_context (unique_ptr<llama_kv_cache> memory).
+
+### Lifetime
+Constructed during llama_context::initialize_kv_cache(). Lives until the
+llama_context is destroyed.
+
+### Key Private Members
+
+const llama_model & model;
+    Reference to the model — used for hparams (n_embd, n_layer).
+
+const llama_hparams & hparams;
+    Aliased from model.hparams. Used for n_embd_k_gqa/v_gqa, n_layer, n_head.
+
+const uint32_t n_pad;
+    Minimum alignment for n_kv. get_n_kv() pads to max(n_pad, 256).
+
+std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+    RAII owners of both the ggml context (tensor metadata) and backend buffer
+    (tensor data) for the KV cache. Indexed by buffer type (one entry per device).
+
+uint32_t head = 0;
+    Ring-buffer search cursor for find_slot(). Points to where to start
+    searching for empty slots. Advances after each allocation.
+
+llama_kv_cells cells;
+    Per-slot occupancy metadata. 243 lines of logic. See doc 05.
+
+std::vector<kv_layer> layers;
+    layers[il].k: F16 [n_embd, kv_size] — key cache for layer il
+    layers[il].v: F16 [n_embd, kv_size] — value cache for layer il
+    One pair per transformer layer.
+
+
+## class llama_kv_cache_context  (llama-kv-cache.h lines 196–251)
+
+### Purpose
+Ephemeral: carries the slot assignments for one batch's microbatches.
+Owns the vector of ubatches and their slot info. Drives the microbatch loop.
+
+### Ownership
+Returned as unique_ptr from init_batch()/init_full().
+Owned by llama_context::run_batch() (local variable mctx).
+
+### Lifetime
+One per decode() call. Destroyed when run_batch() returns.
+
+### Key Private Members
+
+llama_kv_status status;
+    LLAMA_KV_STATUS_SUCCESS / FAILED_PREPARE / FAILED_COMPUTE.
+    Checked by run_batch before starting the loop.
+
+llama_kv_cache * kv;
+    Back-pointer to the persistent cache. All graph API calls forward to kv.
+
+size_t i_cur = 0;
+    Index of the current microbatch within ubatches[].
+    Incremented by next(). apply() and get_ubatch() use i_cur.
+
+slot_info_vec_t sinfos;
+    sinfos[i] = slot assignments for microbatch i. Computed by prepare().
+
+std::vector<llama_ubatch> ubatches;
+    Owns the microbatch data (shared_ptr<data_t> inside each ubatch).
+    One ubatch per call to split_simple() during init_batch.
+
+uint32_t n_kv = 0;
+    The attention window size for the CURRENT microbatch.
+    Set by apply() via kv->get_n_kv(). Used by graph builder via get_n_kv().
+
+### Key Public Methods
+    next()                 — advance i_cur; return false when done
+    apply()                — commit slot i_cur; update n_kv
+    get_ubatch()           — return ubatches[i_cur]
+    get_k/get_v(ctx, il)   — forward to kv->get_k/v(ctx, il, n_kv)
+    cpy_k/cpy_v(...)       — forward to kv->cpy_k/v with current i_cur slot info
+    build_input_kv_idxs()  — forward to kv (allocate input tensor node)
+    set_input_kv_idxs()    — forward with sinfos[i_cur]
+    set_input_kq_mask()    — forward to kv
+
+
+================================================================================
+# FUNCTIONS
+
+## Constructor  (llama-kv-cache.cpp lines 21–116)
+
+### Signature
+    llama_kv_cache::llama_kv_cache(
+        const llama_model & model,
+              ggml_type     type_k,
+              ggml_type     type_v,
+              bool          offload,
+              uint32_t      kv_size,
+              uint32_t      n_pad)
+
+### Called By
+    llama_model::create_memory() (llama-model.cpp line 121):
+        return new llama_kv_cache(*this, GGML_TYPE_F16, GGML_TYPE_F16,
+                                   cparams.offload_kqv, cparams.n_ctx_seq, 1)
+
+### Line-by-line:
+
+Line 28: : model(model), hparams(model.hparams), n_pad(n_pad)
+    Initialize references. hparams alias avoids model.hparams. in every call.
+
+Line 30: GGML_ASSERT(kv_size % std::max(n_pad, 1u) == 0)
+    kv_size must be a multiple of the padding alignment. Ensures get_n_kv()
+    cannot return a value greater than kv_size.
+
+Line 32: cells.resize(kv_size)
+    Allocate metadata for kv_size slots. See doc 05.
+
+Lines 38–58: ctx_map + ctx_for_buft lambda.
+    Groups layers by buffer type so all layers on the same device share one
+    ggml_context (one ggml_init call, one allocation later).
+    ctx_map is a map<ggml_backend_buffer_type_t, ggml_context_ptr, buft_cmp>.
+    buft_cmp compares by name string (device names are unique).
+    ctx_for_buft: finds or creates the context for a given buffer type.
+        If found: return existing context (reuse for next layer).
+        If not: ggml_init with mem_size = 2 * n_layer * tensor_overhead.
+        The factor 2 is for K and V tensors.
+
+Lines 62–73: Resolve KV buffer type.
+    kv_buft = CPU by default.
+    If offload: iterate devices, use the first GPU device's buffer type.
+    All layers go to the same device (single-device simplification).
+
+Lines 75–88: Create K and V tensor descriptors for each layer.
+    n_embd_k = hparams.n_embd_k_gqa() = head_dim_k × n_head_kv
+    n_embd_v = hparams.n_embd_v_gqa() = head_dim_v × n_head_kv
+    For this model: head_dim_k = head_dim_v = n_embd / n_head.
+
+    ggml_new_tensor_2d(ctx, type_k, n_embd_k, kv_size)
+        Shape: [n_embd, kv_size]. Each row is one slot.
+        no_alloc=true in the context → data pointer is null until allocation.
+
+    ggml_format_name(k, "cache_k_l%d", il)
+        Named for debugging. Not used by the graph (referenced by pointer, not name).
+
+    layers.push_back({ k, v })
+
+Lines 91–108: Allocate backend buffers.
+    For each (buft, ctx) in ctx_map:
+        If no_alloc flag (test path):
+            ggml_backend_buft_alloc_buffer(buft, 0) — zero-size buffer
+            Manually point each tensor to it.
+        Else (normal path):
+            buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft)
+            Allocates one contiguous buffer for all K/V tensors in that context.
+            Sets each tensor's data pointer into its slice of the buffer.
+
+        ggml_backend_buffer_clear(buf, 0) — zero-initialize to avoid NaN attention.
+        ctxs_bufs.emplace_back(std::move(ctx), buf) — transfer ownership.
+
+Line 110: Summary log: total MiB, slot count, layer count, K/V types and sizes.
+
+
+## clear()  (llama-kv-cache.cpp lines 122–130)
+
+### Signature
+    void llama_kv_cache::clear(bool data)
+
+### Called By
+    User-facing API (through llama_context) to reset context state.
+
+### Line-by-line:
+Line 123: cells.reset() — clear all slot metadata (positions, sequences).
+Line 124: head = 0      — reset ring-buffer cursor.
+Lines 125–129: If data=true, also zero the K/V tensor data in all backends.
+    This is slower (requires GPU memset if offloaded) but ensures no stale
+    activations survive the reset.
+
+
+## seq_rm()  (llama-kv-cache.cpp lines 132–157)
+
+### Signature
+    bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1)
+
+### Purpose
+Remove all tokens of seq_id in position range [p0, p1) from the cache.
+If seq_id == -1, removes ALL sequences in that range.
+
+### Line-by-line:
+Lines 133–134: Normalize p0/p1: p0 < 0 → 0; p1 < 0 → MAX_INT.
+    This lets callers use seq_rm(-1, -1, -1) to mean "remove everything."
+
+Lines 136–145: seq_id >= 0 path.
+    For each slot i:
+        If pos_in(i, p0, p1): check if slot is in range.
+        If seq_has(i, seq_id): this slot belongs to the target sequence.
+        cells.seq_rm(i, seq_id): remove seq_id from slot.
+            Returns true if slot is now empty → update new_head.
+    new_head = earliest freed slot. Update head if it's earlier than current.
+
+Lines 147–155: seq_id == -1 path (remove all).
+    cells.rm(i) removes the slot from ALL sequences immediately.
+
+Line 145: if (new_head != cells.size() && new_head < head) head = new_head
+    Move the search cursor backward to reuse freed slots early.
+    Without this, find_slot would always scan forward past freed slots.
+
+Line 156: return true — always succeeds (no notion of "not found").
+
+
+## seq_cp()  (llama-kv-cache.cpp lines 165–180)
+
+### Signature
+    void llama_kv_cache::seq_cp(
+        llama_seq_id seq_id_src, llama_seq_id seq_id_dst,
+        llama_pos p0, llama_pos p1)
+
+### Purpose
+Fork a sequence: mark all slots owned by seq_id_src in [p0, p1) as also
+belonging to seq_id_dst. No tensor data is copied.
+
+### Why it exists:
+Prefix sharing. When two completions diverge from the same prompt, the prompt
+tokens don't need to be re-encoded. seq_cp() marks those slots as shared,
+so both sequences see them in their attention mask.
+
+### Line-by-line:
+Line 168: if (seq_id_src == seq_id_dst) return — no-op.
+Lines 170–171: Assert both IDs are valid.
+Lines 173–174: Normalize p0/p1 (negative → extreme values).
+Lines 176–179: For each slot i in [p0, p1) owned by src: cells.seq_add(i, dst).
+    seq_add increments seq_pos[dst][pos[i]].
+    Both sequences now see the slot in their attention windows.
+
+
+## find_slot()  (llama-kv-cache.cpp lines 234–260)
+
+### Signature
+    llama_kv_cache::slot_info llama_kv_cache::find_slot(
+        const llama_ubatch & ubatch) const
+
+### Called By
+    llama_kv_cache::prepare() — called speculatively for each microbatch
+
+### Purpose
+Find n_tokens empty slots. Returns empty slot_info if the cache is too full.
+
+### Ring buffer strategy:
+Starts searching from `head`. If there are enough free slots before `head`
+to fit the new tokens, restarts from 0 (keeps the cache compact, avoiding
+fragmentation at the front as tokens are evicted from old sequences).
+
+### Line-by-line:
+Line 235: n_tokens = ubatch.n_tokens.
+
+Lines 237–239: If n_tokens > cache size: log error, return empty (impossible to fit).
+
+Line 243: res.idxs.reserve(n_tokens)
+
+Line 245: cur = head.
+Line 246: if (cur > cells.get_used() + 2*n_tokens) cur = 0
+    Heuristic: if there are at least n_tokens free before `head`, restart from 0.
+    cells.get_used() = occupied slot count. If total - occupied ≥ n_tokens and
+    most of them are near the front, resetting cur avoids long forward scans.
+
+Lines 250–257: Main search loop.
+    while (res.idxs.size() < n_tokens):
+        if (cur >= cells.size()) cur = 0  — wrap around
+        if (n_tested >= cells.size()) return {}  — full scan, still not enough
+        if (cells.is_empty(cur)) res.idxs.push_back(cur)
+        cur++; n_tested++
+
+    Returns when n_tokens empty slots found (not necessarily contiguous).
+
+
+## apply_ubatch()  (llama-kv-cache.cpp lines 264–280)
+
+### Signature
+    void llama_kv_cache::apply_ubatch(
+        const slot_info & sinfo, const llama_ubatch & ubatch)
+
+### Called By
+    llama_kv_cache::prepare() — speculatively (then rolled back)
+    llama_kv_cache_context::apply() — for real before graph execution
+
+### Purpose
+Write token metadata into the cache slots reserved by find_slot.
+The actual K/V tensor data is written later by the graph's cpy_k/cpy_v ops.
+
+### Line-by-line:
+Line 265: assert(sinfo.size() == ubatch.n_tokens)
+
+Lines 267–277: For each token i:
+    idx = sinfo.idxs[i]
+
+    Lines 271–272: If slot idx is occupied: cells.rm(idx)
+        This handles slot reuse (e.g., after evicting old tokens and reusing
+        their slots). Removes all sequence metadata before overwriting.
+
+    Line 273: cells.pos_set(idx, ubatch.pos[i])
+        Write the new token's position into the slot.
+
+    Lines 274–276: For each sequence s owning token i:
+        cells.seq_add(idx, ubatch.seq_id[i][s])
+        Mark the slot as belonging to that sequence.
+
+Line 279: head = sinfo.idxs.back() + 1
+    Advance the ring-buffer cursor past the last allocated slot.
+    Next find_slot starts searching from here.
+
+
+## prepare()  (llama-kv-cache.cpp lines 288–317)
+
+### Signature
+    llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(
+        const std::vector<llama_ubatch> & ubatches)
+
+### Called By
+    llama_kv_cache::init_batch() (line 213): auto sinfos = prepare(ubatches)
+
+### Purpose
+Find slot assignments for ALL microbatches in one pass, then roll back all
+changes. This ensures microbatch[i+1]'s find_slot doesn't return slots already
+claimed by microbatch[i], without permanently modifying the cache.
+
+### Algorithm: speculative apply + rollback
+
+State captured before each microbatch:
+    struct state_t {
+        slot_info       sinfo;           — the slot assignment
+        uint32_t        head_old;        — cursor before apply
+        llama_kv_cells  cells_snapshot;  — sparse snapshot of modified slots
+    };
+
+Lines 301–308: Forward pass (speculative):
+    For each ubatch:
+        sinfo = find_slot(ubatch)     — find empty slots (sees previous claims)
+        if empty: success = false; break
+        states.push_back({ sinfo, head, cells.cp(sinfo.idxs) })
+        apply_ubatch(sinfo, ubatch)   — mark slots as occupied (speculative)
+        res.push_back(sinfo)
+
+Lines 311–314: Rollback (reverse order):
+    For each state in reverse:
+        cells.set(it->sinfo.idxs, it->cells_snapshot)  — restore slot state
+        head = it->head_old                             — restore cursor
+
+Line 316: return success ? res : empty_vec
+
+WHY REVERSE ORDER: If microbatch[0] occupied slot 5 and microbatch[1] occupied
+slot 7, we must restore slot 7 first (undo microbatch[1]) before slot 5
+(undo microbatch[0]). In practice the order doesn't matter because each
+state_t independently captures and restores its own slots, but reverse
+prevents any potential reference-ordering issues.
+
+
+## init_batch()  (llama-kv-cache.cpp lines 196–219)
+
+### Signature
+    std::unique_ptr<llama_kv_cache_context> llama_kv_cache::init_batch(
+        llama_batch_allocr & balloc, uint32_t n_ubatch)
+
+### Called By
+    llama_context::run_batch() (llama-context.cpp line 403):
+        auto mctx = memory->init_batch(*balloc, cparams.n_ubatch)
+
+### Line-by-line:
+Line 200: balloc.split_reset()
+    Reset the microbatch cursor to token 0.
+
+Lines 202–207: Collect all microbatches.
+    while (true):
+        ubatch = balloc.split_simple(n_ubatch)
+        if (ubatch.n_tokens == 0) break
+        ubatches.push_back(ubatch)
+
+Lines 209–211: Check all tokens were consumed.
+    balloc.get_n_used() < balloc.get_n_tokens() → some tokens couldn't be split
+    (shouldn't happen in practice — returns FAILED_PREPARE to be safe).
+
+Lines 213–215: speculative slot allocation.
+    auto sinfos = prepare(ubatches)
+    If sinfos.empty() → return FAILED_PREPARE (cache full).
+
+Line 218: return context with sinfos and ubatches.
+
+
+## get_k() / get_v()  (llama-kv-cache.cpp lines 343–369)
+
+### Signatures
+    ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv) const
+    ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv) const
+
+### Called By
+    llm_graph_context::build_transformer() via mctx->get_k(ctx0, il):
+        ggml_tensor * K_full = mctx->get_k(ctx0, il)
+        (mctx wrapper passes n_kv internally)
+
+### Purpose
+Return a 3D view of the first n_kv slots of the K (or V) cache for layer il.
+The view shape [head_dim, n_head, n_kv] matches what build_attn_mha expects.
+
+### Line-by-line (get_k):
+Line 344: auto * k = layers[il].k     — the F16 [n_embd, kv_size] tensor
+Line 345: head_dim = hparams.n_embd_head_k()  = n_embd / n_head
+Line 346: n_head   = hparams.n_head_kv()
+Line 347: n_embd   = k->ne[0]  = head_dim × n_head (derived from tensor)
+
+Line 349–353: ggml_view_3d(ctx, k, head_dim, n_head, n_kv,
+    row_size(type, head_dim),   — stride between rows within a head
+    row_size(type, n_embd),     — stride between heads within a slot
+    0)                          — byte offset from start of k
+
+The strides split the flat [n_embd, kv_size] layout into logical [head_dim, n_head, n_kv]:
+    dim 0: head_dim elements (the key vector for one head)
+    dim 1: n_head (which head)
+    dim 2: n_kv (which cache slot)
+
+WHY n_kv NOT kv_size: We only need to attend over the occupied slots, not the
+entire cache. get_n_kv() returns the padded minimum (≥ used_max_p1).
+
+
+## cpy_k() / cpy_v()  (llama-kv-cache.cpp lines 373–402)
+
+### Signatures
+    ggml_tensor * llama_kv_cache::cpy_k(
+        ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * kv_idxs, int32_t il) const
+    ggml_tensor * llama_kv_cache::cpy_v(...)
+
+### Called By
+    llm_graph_context::build_transformer() (llama-graph.cpp line 279):
+        mctx->cpy_k(ctx0, K, kv_idxs, il)
+        mctx->cpy_v(ctx0, V, kv_idxs, il)
+
+### Purpose
+Scatter k_cur (current token's K vectors) into the reserved cache slots.
+Uses ggml_set_rows which writes row i of k_cur into row kv_idxs[i] of k.
+
+### Line-by-line (cpy_k):
+Line 379: GGML_ASSERT(row_size(k_cur->type, k_cur->ne[0]) == k_cur->nb[1])
+    Verify k_cur is contiguous: row stride == element_size * width.
+    ggml_set_rows requires contiguous input rows.
+
+Lines 382–383: Merge [head_dim, n_head] into [n_embd] for scatter.
+    n_embd = k_cur->ne[0] × k_cur->ne[1]   (head_dim × n_head)
+    n_tokens = k_cur->ne[2]
+    flat = ggml_view_2d(ctx, k_cur, n_embd, n_tokens, k_cur->nb[2], 0)
+    Reshapes from [head_dim, n_head, n_tokens] to [n_embd, n_tokens].
+
+Line 385: return ggml_set_rows(ctx, k, flat, kv_idxs)
+    k: the full [n_embd, kv_size] cache tensor
+    flat: the new tokens' K vectors [n_embd, n_tokens]
+    kv_idxs: [n_tokens] I64 array of target slot indices
+    ggml_set_rows writes flat[i] into k[kv_idxs[i]].
+
+
+## build_input_kv_idxs()  (llama-kv-cache.cpp lines 408–413)
+
+### Signature
+    ggml_tensor * llama_kv_cache::build_input_kv_idxs(
+        ggml_context * ctx, const llama_ubatch & ubatch) const
+
+### Called By
+    llm_graph_context::build_transformer() (llama-graph.cpp line 220):
+        ggml_tensor * kv_idxs = mctx->build_input_kv_idxs(ctx0, ubatch)
+
+### Purpose
+Allocate a graph input tensor node for the slot indices. The actual index
+values are written later by set_input_kv_idxs() (after slot allocation).
+
+### Line-by-line:
+Line 410: auto * kv_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, ubatch.n_tokens)
+    I64 (int64_t): ggml_set_rows requires I64 indices.
+
+Line 411: ggml_set_input(kv_idxs)
+    Marks this tensor as an "input": the scheduler keeps it on host memory
+    so set_input_kv_idxs can write to it directly (no GPU→CPU sync needed).
+
+Line 412: return kv_idxs  — stored as res->inputs.kv_idxs
+
+
+## set_input_kv_idxs()  (llama-kv-cache.cpp lines 415–424)
+
+### Signature
+    void llama_kv_cache::set_input_kv_idxs(
+        ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const
+
+### Called By
+    llm_graph_result::set_inputs() (llama-graph.cpp line 65):
+        mctx->set_input_kv_idxs(inputs.kv_idxs, ubatch)
+    (mctx wrapper passes sinfos[i_cur] as sinfo)
+
+### Line-by-line:
+Line 417: GGML_ASSERT(sinfo.size() == ubatch->n_tokens)
+Line 418: GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer))
+    Input tensors are always on host. This assert catches misconfiguration.
+
+Lines 420–423: Write slot indices.
+    int64_t * data = (int64_t *) dst->data
+    for i in 0..sinfo.size(): data[i] = sinfo.idxs[i]
+
+
+## set_input_kq_mask()  (llama-kv-cache.cpp lines 439–463)
+
+### Signature
+    void llama_kv_cache::set_input_kq_mask(
+        ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const
+
+### Purpose
+Write the causal attention mask. For each (token i, cache slot j) pair:
+  dst[i * n_kv + j] = 0.0f  if token i can attend to slot j
+  dst[i * n_kv + j] = -inf  otherwise
+
+Three conditions must ALL hold for visibility (line 455–458):
+  1. !cells.is_empty(j)         — slot has data
+  2. cells.seq_has(j, seq_id)   — slot belongs to token i's sequence
+  3. !causal_attn || cells.pos_get(j) <= pos_i  — causal: slot is not future
+
+After softmax, -inf entries become weight 0. The slot effectively doesn't
+contribute to the output for that token.
+
+### Line-by-line:
+Lines 443–445: Extract n_tokens, n_kv, data pointer from args.
+
+Lines 447–462: Nested loops over tokens (outer) and cache slots (inner).
+    Line 448: seq_id = ubatch->seq_id[i][0]  — primary sequence
+    Line 449: pos_i  = ubatch->pos[i]
+    Line 451–458: visible = conditions 1 & 2 & 3 (causal conditional)
+    Line 460: data[i * n_kv + j] = visible ? 0.0f : -INFINITY
+
+
+================================================================================
+# llama_kv_cache_context Methods
+
+## Constructors  (llama-kv-cache.cpp lines 485–501)
+
+Three constructors:
+1. Error path: llama_kv_cache_context(llama_kv_status status)
+   Sets status, everything else null. Callers check get_status() before use.
+
+2. init_full path: llama_kv_cache_context(llama_kv_cache * kv)
+   For reserve_scheduler(). Dummy sinfo with one slot (index 0).
+   n_kv = kv->get_size() (full cache, worst case).
+
+3. Normal path: init_batch path — takes kv, sinfos, ubatches.
+   status = SUCCESS. i_cur = 0. n_kv = 0 (set by apply()).
+
+## next()  (line 503–506)
+
+    bool next() { return ++i_cur < ubatches.size(); }
+
+Advance to next microbatch. Returns false when all processed.
+Called in: while (mctx->next()) loop in run_batch.
+
+## apply()  (lines 508–513)
+
+    bool apply() {
+        kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+        n_kv = kv->get_n_kv();
+        return true;
+    }
+
+CRITICAL: This is where slot assignments become permanent.
+prepare() ran speculatively — apply() makes one real.
+n_kv is set here (after apply_ubatch moves the cursor) for graph builder use.
+
+## get_n_kv()  (llama-kv-cache.cpp line 520)
+
+Delegates to n_kv field (set by apply()). O(1).
+
+## Forwarding wrappers  (lines 525–550)
+
+get_k, get_v, cpy_k, cpy_v, build_input_kv_idxs all forward to kv with the
+same signature, passing i_cur's slot info where needed.
+set_input_kv_idxs adds sinfos[i_cur] to the kv call.
+set_input_kq_mask forwards directly (mask generation reads cells directly).
+
+
+================================================================================
+# CALL GRAPH
+
+## Incoming
+    llama_context::initialize_kv_cache()  → constructor (via model.create_memory)
+    llama_context::run_batch()            → init_batch(balloc, n_ubatch)
+                                           → mctx->apply()
+                                           → mctx->next()
+    llama_context::reserve_scheduler()    → init_full()
+    llm_graph_context::build_transformer()→ mctx->build_input_kv_idxs()
+                                           → mctx->get_k/get_v()
+                                           → mctx->cpy_k/cpy_v()
+    llm_graph_result::set_inputs()        → mctx->set_input_kv_idxs()
+                                           → mctx->set_input_kq_mask()
+    User via llama_context accessors      → seq_rm(), seq_cp()
+
+## Outgoing
+    cells.resize/reset/is_empty/cp/set/rm       ← metadata management
+    cells.pos_set/seq_add/seq_rm/seq_has        ← slot lifecycle
+    cells.used_max_p1/get_used                  ← statistics
+    balloc.split_reset/split_simple             ← microbatch iteration
+    balloc.get_n_used/get_n_tokens             ← validation
+    ggml_view_3d/view_2d                        ← tensor view construction
+    ggml_set_rows                               ← scatter write op
+    ggml_new_tensor_1d/set_input               ← input tensor allocation
+    ggml_backend_buffer_clear                   ← zero-init on construction/clear
+    ggml_backend_alloc_ctx_tensors_from_buft   ← one-time allocation
+
+
+================================================================================
+# DATA FLOW
+
+At construction:
+    model.hparams (n_embd, n_layer, n_head)
+        → ggml_new_tensor_2d(ctx, F16, n_embd, kv_size) per layer per K/V
+        → ggml_backend_alloc_ctx_tensors_from_buft → backend buffer
+        → layers[il].k/v point into buffer
+
+During decode step (per microbatch):
+    1. init_batch():
+        balloc microbatches → prepare() → sinfos[i]
+        (speculative apply_ubatch + rollback)
+    2. mctx->apply():
+        apply_ubatch(sinfos[i], ubatch):
+            cells.pos_set + cells.seq_add for each token
+        n_kv = get_n_kv() = GGML_PAD(used_max_p1(), 256)
+    3. build_graph():
+        build_input_kv_idxs → I64 [n_tokens] input node
+        get_k/get_v → view [head_dim, n_head, n_kv]
+        cpy_k/cpy_v → ggml_set_rows nodes (scatter into cache)
+    4. set_inputs():
+        set_input_kv_idxs → write sinfos[i].idxs into kv_idxs tensor
+        set_input_kq_mask → write 0/-inf into kq_mask_f32 tensor
+    5. execute graph:
+        K_cur = Q @ Wk; written to cache via cpy_k
+        V_cur = Q @ Wv; written to cache via cpy_v
+        K_full = layers[il].k view [n_embd, n_kv]
+        V_full = layers[il].v view [n_embd, n_kv]
+        attn_output = attention(Q, K_full, V_full, kq_mask)
+
+
+================================================================================
+# SYSTEMS ANALYSIS
+
+WHY F16 KV:
+F16 uses half the memory of F32, allowing twice as many slots for the same
+VRAM. Attention precision loss from F16 KV is minimal because the softmax
+already normalizes the output to sum 1. Common production tradeoff.
+
+WHY NON-TRANSPOSED V:
+Production llama.cpp transposes V before storage (V stored as [kv_size, n_embd])
+to optimize the V·scores matmul. This runtime stores V non-transposed (same
+layout as K: [n_embd, kv_size]). The scalar attention path transposes V at
+compute time. Flash attention reads it directly. The non-transposed layout
+simplifies cpy_v (same code as cpy_k) at the cost of a transpose op in scalar mode.
+
+WHY PREPARE() SPECULATIVE:
+The goal: find slots for ALL microbatches before executing ANY of them.
+Without speculative allocation, microbatch[0] would execute (consuming GPU
+time), then microbatch[1] might fail to find slots — we'd need to roll back
+partial execution (impossible). Doing all allocation upfront ensures either
+all microbatches fit or we report "cache full" before any compute.
+
+WHY PADDING N_KV TO 256:
+ggml compiles a compute graph once per shape. If n_kv changes every step
+(grows as the context fills), each step would rebuild the graph from scratch.
+By rounding n_kv up to the nearest 256, the shape stays constant for 256
+consecutive decode steps, enabling graph reuse in backends that cache it
+(e.g., CUDA graphs). This is a key inference throughput optimization.
+
+RING BUFFER COMPACTNESS:
+head tracks where we left off. The restart-from-0 heuristic in find_slot
+prevents the search from always scanning forward: once many tokens are evicted
+from the beginning of the cache, restarting from 0 fills those freed slots
+rather than reaching the end and wrapping expensively.
+
+
+================================================================================
+# END-OF-FILE SUMMARY
+
+## Core Concepts Taught
+1. KV cache = persistent tensor storage + metadata (two separate concerns).
+2. Speculative apply + rollback: find all slots before committing any.
+3. get_n_kv() padding: constant graph shape across decode steps for CUDA graph reuse.
+4. Prefix sharing: seq_add() on occupied slot, no data copy.
+5. cpy_k/cpy_v via ggml_set_rows: graph node that scatters new K/V into cache.
+
+## Critical Functions
+    Constructor          — tensor allocation and device selection
+    prepare()            — speculative slot allocation for all microbatches
+    apply_ubatch()       — the permanent commit (called from mctx->apply())
+    get_k/get_v          — provide cache views to the graph builder
+    cpy_k/cpy_v          — scatter writes: new K/V into reserved slots
+    set_input_kq_mask()  — the attention mask: visibility of cache slots per token
+
+## Suggested Next File
+    docs/07_graph.txt — how the compute graph is built from model weights and KV cache views

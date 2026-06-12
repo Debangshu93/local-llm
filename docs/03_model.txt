@@ -1,0 +1,378 @@
+================================================================================
+FILE: src/llama-model.h   ( 82 lines)
+FILE: src/llama-model.cpp (140 lines)
+================================================================================
+
+PURPOSE
+-------
+Base class for all model architectures. Provides shared infrastructure:
+GGUF loading (hparams, vocab, weights), KV cache creation, and compute graph
+dispatch. Architecture-specific behavior is delegated via three pure virtual
+methods implemented by derived classes (llama_model_tiny).
+
+ARCHITECTURAL CONTEXT
+---------------------
+    llama_model_load_from_file(path, params)   [llama.h]
+        ↓ creates
+    llama_model_loader ml(path)
+        ↓ creates
+    llama_model * model = llama_model_create(ml, params)  → new llama_model_tiny(params)
+        ↓ then sequentially:
+    model->load_hparams(ml)      ← reads GGUF metadata
+    model->load_vocab(ml)        ← reads tokenizer tables
+    model->load_tensors(ml)      ← registers + allocates + loads weights
+        ↓ stored by caller
+    llama_context ctx(*model, ctx_params)
+        ↓ calls
+    model->create_memory(...)    ← allocates KV cache
+        ↓ at inference time:
+    model->build_graph(params)   ← constructs ggml compute graph DAG
+
+DEPENDENCIES
+------------
+    llama.h              — llama_model_params, llama_batch
+    llama-graph.h        — llm_graph_params, llm_graph_context
+    llama-hparams.h      — llama_hparams struct
+    llama-vocab.h        — llama_vocab (tokenization tables)
+    llama-model-loader.h — llama_model_loader (GGUF loading)
+    llama-kv-cache.h     — llama_kv_cache (returned by create_memory)
+    llama-cparams.h      — llama_cparams (context configuration)
+    models/models.h      — llama_model_tiny declaration
+
+
+================================================================================
+TYPE: struct llama_layer  (llama-model.h lines 18–31)
+================================================================================
+
+Weight tensors for one transformer layer. All fields are null-initialized;
+load_arch_tensors() fills them via ml.register_tensor().
+
+    struct ggml_tensor * attn_norm = nullptr;  // RMSNorm scale  [n_embd]
+    struct ggml_tensor * wq = nullptr;          // Q projection   [n_embd, n_embd]
+    struct ggml_tensor * wk = nullptr;          // K projection   [n_embd, n_embd]
+    struct ggml_tensor * wv = nullptr;          // V projection   [n_embd, n_embd]
+    struct ggml_tensor * wo = nullptr;          // output proj    [n_embd, n_embd]
+    struct ggml_tensor * ffn_norm = nullptr;    // RMSNorm scale  [n_embd]
+    struct ggml_tensor * ffn_gate = nullptr;    // SwiGLU gate    [n_embd, n_ff]
+    struct ggml_tensor * ffn_up   = nullptr;    // SwiGLU value   [n_embd, n_ff]
+    struct ggml_tensor * ffn_down = nullptr;    // SwiGLU output  [n_ff,   n_embd]
+
+The 9 tensors per layer correspond to one full transformer sub-layer pair:
+    attn_norm + wq/wk/wv/wo → pre-attention norm + multi-head attention
+    ffn_norm + ffn_gate/up/down → pre-FFN norm + SwiGLU feed-forward
+
+
+================================================================================
+TYPE: struct llama_model  (llama-model.h lines 48–82)
+================================================================================
+
+PUBLIC MEMBERS:
+    llama_hparams hparams = {};       — transformer shape parameters
+    llama_vocab   vocab;              — tokenizer (loaded by load_vocab)
+
+    struct ggml_tensor * tok_embd    = nullptr;  // [n_embd, n_vocab]
+    struct ggml_tensor * output_norm = nullptr;  // [n_embd]
+    struct ggml_tensor * output      = nullptr;  // [n_embd, n_vocab]
+
+    std::vector<std::pair<
+        ggml_context_ptr,
+        std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+        — Keeps ggml contexts and backend buffers alive for the model's lifetime.
+          One entry per backend device used. Populated by load_tensors().
+          Freed when the model is destroyed (RAII).
+
+    std::vector<llama_layer> layers;
+        — Per-layer weight tensors. Resized to hparams.n_layer by load_tensors().
+
+PROTECTED MEMBERS:
+    llama_model_params params;
+        — GPU offload settings passed at construction.
+
+PUBLIC METHODS (non-virtual, shared implementation):
+    void load_hparams (llama_model_loader & ml)
+    void load_vocab   (llama_model_loader & ml)
+    bool load_tensors (llama_model_loader & ml)
+    llama_kv_cache * create_memory(ggml_type type_k, ggml_type type_v,
+                                    const llama_cparams & cparams) const
+    ggml_cgraph * build_graph(const llm_graph_params & params) const
+
+PURE VIRTUAL METHODS (must be overridden):
+    virtual void load_arch_hparams(llama_model_loader & ml) = 0
+    virtual void load_arch_tensors(llama_model_loader & ml) = 0
+    virtual std::unique_ptr<llm_graph_context>
+        build_arch_graph(const llm_graph_params & params) const = 0
+
+
+================================================================================
+FUNCTION: llama_model_create  (llama-model.cpp lines 31–35)
+================================================================================
+
+    llama_model * llama_model_create(
+        llama_model_loader & ml,
+        const llama_model_params & params) {
+        return new llama_model_tiny(params);
+    }
+
+PURPOSE: Architecture factory. Currently always creates llama_model_tiny.
+In a full system this would examine ml.metadata (e.g., read an architecture
+string key) and dispatch to different constructors.
+
+Note: ml is passed but not used — the architecture is unconditional. Adding
+a second architecture would require reading ml.read_string("llm.arch") here.
+
+
+================================================================================
+FUNCTION: load_hparams  (llama-model.cpp lines 44–54)
+================================================================================
+
+PURPOSE: Read all transformer shape parameters from GGUF into hparams.
+Called once after construction, before any tensors are registered.
+
+LINE-BY-LINE:
+
+Line 45: hparams.n_ctx_train = ml.read_u32("llm.context_length");
+    The context length the model was trained with (not the inference context).
+    Used for attention mask sizing in some variants (not this one).
+
+Line 46: hparams.n_embd = ml.read_u32("llm.embedding_length");
+    Hidden state dimension. Every projection matrix has n_embd rows or columns.
+
+Line 47: hparams.n_layer = ml.read_u32("llm.block_count");
+    Number of transformer blocks. Determines layers[] vector size.
+
+Line 49: ml.try_read_u32("llm.attention.head_count", hparams.n_attn_heads);
+    Number of attention heads. Optional: defaults to a reasonable value if absent.
+    head_dim = n_embd / n_attn_heads must be an integer.
+
+Line 50: ml.try_read_u32("llm.feed_forward_length", hparams.n_ffn_dim);
+    FFN intermediate size. Optional: defaults to 4 * n_embd if absent.
+
+Line 51: ml.try_read_f32("llm.attention.layer_norm_rms_epsilon", hparams.f_norm_rms_eps);
+    Small epsilon to prevent division by zero in RMSNorm: rms = sqrt(mean(x²) + ε).
+    Optional: typically 1e-5 or 1e-6.
+
+Line 53: load_arch_hparams(ml);
+    Virtual dispatch → llama_model_tiny::load_arch_hparams (no-op).
+    Extension point for architectures needing extra GGUF keys.
+
+
+================================================================================
+FUNCTION: load_vocab  (llama-model.cpp lines 60–62)
+================================================================================
+
+    void llama_model::load_vocab(llama_model_loader & ml) {
+        vocab.load(ml);
+    }
+
+Delegates entirely to llama_vocab::load(ml). The vocab object reads token
+strings, special token IDs, and tokenizer type from ml.metadata.
+See llama-vocab.h/cpp for the full vocabulary loading pipeline.
+
+
+================================================================================
+FUNCTION: load_tensors  (llama-model.cpp lines 75–108)
+================================================================================
+
+PURPOSE: Three-phase weight loading: select backend device, register tensors
+(with shape verification), then allocate one buffer and read data from file.
+
+LINE-BY-LINE:
+
+Line 76: layers.resize(hparams.n_layer);
+    Allocates the layer array sized to the actual model depth.
+    All llama_layer fields start null; filled by load_arch_tensors() next.
+
+Lines 80–89: Backend selection.
+    weight_buft defaults to CPU.
+    If params.n_gpu_layers != 0, iterate devices looking for the first GPU
+    (non-CPU device). The simplified model uses one device for all tensors.
+
+Line 95: load_arch_tensors(ml);
+    Virtual dispatch → llama_model_tiny::load_arch_tensors(ml).
+    Calls ml.register_tensor(name, shape) for every weight. After this:
+      - tok_embd, output_norm, output are set.
+      - layers[il].wq, .wk, etc. are set for all layers.
+      All pointers hold valid descriptors with data still null.
+
+Line 100: auto result = ml.load(weight_buft);
+    Phase 4 of the loader:
+      a) Allocates one contiguous backend buffer for all registered tensors.
+      b) Reads bytes from the GGUF file into the buffer.
+    Returns { work_ctx (moved), buffer }.
+
+Lines 103–105: Transfer ownership to model.
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(std::move(result.buf));
+    ctxs_bufs.emplace_back(std::move(result.ctx), std::move(bufs));
+
+    ctxs_bufs keeps both the ggml_context (tensor metadata) and backend buffer
+    (tensor data) alive. They must outlive any compute graph that references
+    their tensors. Stored as pairs to keep metadata and data together.
+
+
+================================================================================
+FUNCTION: create_memory  (llama-model.cpp lines 117–122)
+================================================================================
+
+PURPOSE: Allocate the KV cache for this model. Called by llama_context
+constructor during initialize_kv_cache().
+
+SIGNATURE:
+    llama_kv_cache * llama_model::create_memory(
+        ggml_type type_k,
+        ggml_type type_v,
+        const llama_cparams & cparams) const
+
+LINE-BY-LINE:
+Line 121: return new llama_kv_cache(*this, type_k, type_v,
+                                     cparams.offload_kqv,
+                                     cparams.n_ctx_seq, 1);
+    Parameters:
+        *this           — model reference (for hparams: n_embd, n_layer, etc.)
+        type_k/type_v   — GGML_TYPE_F16 (half-precision for memory efficiency)
+        offload_kqv     — whether to place KV tensors on GPU
+        n_ctx_seq       — slots per sequence = total context / n_seq_max
+        1               — n_pad (stride alignment, min 256 applied in cache)
+
+The KV cache is always F16 regardless of weight precision. This is a
+deliberate simplification: F16 KV uses half the memory of F32 with negligible
+accuracy loss for the key/value accumulation.
+
+
+================================================================================
+FUNCTION: build_graph  (llama-model.cpp lines 128–132)
+================================================================================
+
+PURPOSE: Dispatch to the architecture-specific graph builder and return the
+completed compute graph.
+
+LINE-BY-LINE:
+Line 129: std::unique_ptr<llm_graph_context> ctx = build_arch_graph(params);
+    Virtual dispatch → llama_model_tiny::build_arch_graph(params).
+    Constructs graph(*this, params) which calls build_transformer(model).
+    After this line, params.res->gf contains the full DAG.
+
+Line 130: ctx->res->set_outputs();
+    Marks t_logits as a graph output so the scheduler keeps it accessible
+    on the host after compute. Without this, the scheduler may choose not
+    to copy it out.
+
+Line 131: return ctx->res->gf;
+    Returns the raw pointer (owned by params.res, not by ctx).
+    The caller (llama_context::build_graph) has already allocated params.res
+    and the graph lives there for the duration of the decode step.
+
+Note: ctx goes out of scope here but params.res remains valid — the context
+object only owned the builder state, not the graph.
+
+
+================================================================================
+FUNCTION: llama_model_default_params  (llama-model.cpp lines 134–139)
+================================================================================
+
+    llama_model_params llama_model_default_params() {
+        return {
+            /*.devices      =*/ nullptr,
+            /*.n_gpu_layers =*/ -1,
+        };
+    }
+
+Returns: devices=nullptr (use all available), n_gpu_layers=-1 (offload all).
+Declared in llama.h. Implemented here.
+Called by users who want default GPU behavior without specifying parameters.
+
+
+================================================================================
+CALL GRAPH
+================================================================================
+
+Incoming (who calls llama_model):
+    llama_model_load_from_file()  →  create / load_hparams / load_vocab / load_tensors
+    llama_context constructor     →  create_memory()
+    llama_context::build_graph()  →  model.build_graph(params)
+    llama_context::run_batch()    →  model.vocab.n_tokens() etc.
+
+Outgoing (what llama_model calls):
+    llama_model_loader::read_u32/f32/try_*  ← load_hparams
+    vocab.load(ml)                           ← load_vocab
+    load_arch_tensors(ml)   virtual          ← load_tensors
+    ml.load(weight_buft)                     ← load_tensors
+    new llama_kv_cache(...)                  ← create_memory
+    build_arch_graph(params)  virtual        ← build_graph
+    ctx->res->set_outputs()                  ← build_graph
+
+
+================================================================================
+DATA FLOW
+================================================================================
+
+Construction + loading (one-time):
+    GGUF file
+        ↓ load_hparams
+    hparams (n_embd, n_layer, n_head, etc.)
+        ↓ load_vocab
+    vocab (token strings, special IDs)
+        ↓ load_tensors → register + load
+    tok_embd, output_norm, output, layers[il].wq ... (live weight data)
+        ↓ stored in ctxs_bufs for lifetime management
+
+Inference (per decode step):
+    llm_graph_params { hparams, cparams, ubatch, sched, mctx, res }
+        ↓ build_graph → build_arch_graph → graph::graph → build_transformer
+    ggml_cgraph * gf (DAG of op nodes referencing weight tensors above)
+        ↓ returned to llama_context::build_graph
+    [schedule → alloc intermediate buffers → set inputs → execute]
+
+
+================================================================================
+SYSTEMS ANALYSIS
+================================================================================
+
+VIRTUAL DISPATCH FOR ARCHITECTURE EXTENSIBILITY:
+The three pure virtual methods create a clean extension contract:
+  1. load_arch_hparams: read any extra GGUF keys
+  2. load_arch_tensors: register exactly the tensors your graph needs
+  3. build_arch_graph:  construct the forward pass using those tensors
+Adding a new architecture requires only deriving from llama_model and
+implementing these three methods. The loading and KV cache infrastructure
+is reused unchanged.
+
+LIFETIME MANAGEMENT:
+ctxs_bufs is the key lifetime manager. It owns two kinds of objects:
+  - ggml_context (tensor metadata): must outlive the compute graph
+  - ggml_backend_buffer (weight data): must outlive any op that reads weights
+Both are destroyed when the model is deleted (or goes out of scope).
+The tensors stored in tok_embd, layers[], etc. are non-owning pointers into
+the contexts stored in ctxs_bufs.
+
+GRAPH BUILD PATTERN:
+build_graph() does not cache the result. The graph is rebuilt every decode step.
+This is intentional: the graph shape changes between prefill (n_tokens > 1)
+and decode (n_tokens = 1), and the ggml scheduler needs to reallocate scratch
+buffers accordingly. (reserve_scheduler() pre-measures the worst case.)
+
+SINGLE DEVICE SIMPLIFICATION:
+load_tensors() uses one backend buffer type for ALL layers. The full llama.cpp
+uses per-layer device assignment to split models across multiple GPUs. This
+simplification makes the weight layout straightforward at the cost of
+single-GPU-only operation.
+
+
+================================================================================
+END-OF-FILE SUMMARY
+================================================================================
+
+CORE CONCEPTS TAUGHT:
+1. Base class + virtual methods = one loading pipeline, many architectures.
+2. ctxs_bufs ties tensor metadata lifetime to tensor data lifetime.
+3. build_graph() rebuilds the DAG each step — not cached, not reused.
+4. Virtual dispatch in build_arch_graph() is the architecture selection point.
+5. create_memory() bridges model shape (hparams) to KV cache allocation.
+
+CRITICAL FUNCTIONS:
+    load_tensors     — orchestrates all three loader phases for weights
+    build_graph      — the entry point for graph construction at inference time
+    create_memory    — factory for the KV cache
+
+SUGGESTED NEXT FILE:
+    docs/04_batch.txt — how user batches are validated and split into microbatches

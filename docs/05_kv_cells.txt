@@ -1,0 +1,473 @@
+================================================================================
+FILE: src/llama-kv-cells.h  (243 lines)
+================================================================================
+
+# FILE OVERVIEW
+
+## Purpose
+
+llama_kv_cells manages the per-slot metadata for the KV cache: which position
+each slot holds and which sequence IDs own it. This is entirely metadata —
+the actual K and V tensor data lives in ggml_tensor objects in llama_kv_cache.
+
+Three responsibilities:
+  1. Occupancy tracking — which slots are empty vs. in use.
+  2. Sequence membership — a slot may be owned by multiple sequences
+     simultaneously (prefix sharing). Stored as a bitset per slot.
+  3. Position queries — the min/max position for each sequence, used by
+     the KV cache continuity check and n_kv calculation.
+
+## Architectural Context
+
+    llama_kv_cache (llama-kv-cache.h)
+        ├── llama_kv_cells cells           ← metadata for all slots
+        └── std::vector<kv_layer> layers   ← actual K/V tensor data
+
+    llama_kv_cells is an implementation detail of llama_kv_cache.
+    It is not exposed in the public API (no external callers).
+
+    Slot lifecycle:
+        pos_set(i, p) + seq_add(i, sid)    — slot i becomes occupied
+        seq_rm(i, sid)                     — remove one sequence from slot
+        rm(i)                              — remove all sequences from slot
+        is_empty(i)                        — check before assigning new data
+
+    Snapshot / restore (used by prepare()):
+        cp(idxs)    — take a sparse snapshot of slots at given indices
+        set(idxs, snapshot)  — restore those slots from the snapshot
+
+## Dependencies
+
+### Included By
+    llama-kv-cache.h    — llama_kv_cache owns llama_kv_cells cells
+
+### Depends On
+    llama.h             — llama_pos, llama_seq_id, LLAMA_MAX_SEQ
+
+### Runtime Relationships
+    llama_kv_cache::find_slot()  — reads is_empty() to find free slots
+    llama_kv_cache::apply_ubatch() — calls pos_set(), seq_add() to mark slots occupied
+    llama_kv_cache::prepare()    — calls cp() before speculative apply, set() to restore
+    llama_kv_cache::seq_rm()     — calls pos_in(), seq_has(), seq_rm()
+    llama_kv_cache::seq_cp()     — calls pos_in(), seq_has(), seq_add()
+    llama_kv_cache::get_n_kv()   — calls used_max_p1()
+    llama_kv_cache::set_input_kq_mask() — calls is_empty(), seq_has(), pos_get()
+
+
+================================================================================
+# TYPES
+
+## class llama_kv_cells  (llama-kv-cells.h lines 24–242)
+
+### Purpose
+Fixed-size array of slot descriptors with O(1) occupancy and O(log n)
+position queries per sequence. Entirely in-memory metadata; no tensor data.
+
+### Ownership
+Value-owned by llama_kv_cache (not a pointer — embedded directly).
+
+### Lifetime
+Created with the kv_cache, destroyed with the kv_cache.
+
+### Member-by-member (private)
+
+std::set<uint32_t> used;
+    Set of occupied slot indices. Maintained on every pos_set/rm/seq_rm call.
+    Enables O(1) get_used(), O(log n) used_min()/used_max_p1().
+    Alternative would be scanning the entire pos[] array — O(n) per query.
+
+std::vector<llama_pos> pos;
+    pos[i]: the sequence position stored in slot i, or -1 if slot i is empty.
+    Used by: is_empty (pos[i]==-1), pos_get, pos_in, set_input_kq_mask.
+
+using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
+std::vector<seq_set_t> seq;
+    seq[i]: bitmask — bit s is set if sequence s owns slot i.
+    Compact (LLAMA_MAX_SEQ/8 bytes per slot). O(1) seq_has, O(1) seq_add/rm.
+    A slot can be owned by multiple sequences simultaneously (prefix sharing).
+    is_empty(i) ≡ pos[i]==-1 (not seq[i].none() — both should agree).
+
+std::map<llama_pos, int> seq_pos[LLAMA_MAX_SEQ];
+    seq_pos[s]: maps position → reference count for sequence s.
+    Reference count > 1 when a position is shared (prefix sharing):
+        seq_add(i, dst) increments the count for pos[i] in seq_pos[dst].
+    Maintained by: seq_pos_inc, seq_pos_dec (called from seq_add, seq_rm, rm).
+    Used by: seq_pos_min/max → O(log n) via begin()/rbegin() on sorted map.
+    WHY REF-COUNT: After seq_cp(), both src and dst sequences see the same slot.
+    When dst later evicts with seq_rm(), the count decrements but src still has it.
+
+INVARIANTS:
+    For all occupied slot i:
+        pos[i] >= 0
+        seq[i].any() == true
+    For all empty slot i:
+        pos[i] == -1
+        seq[i].none() == true
+    For each sequence s:
+        seq_pos[s] = { pos[i]: seq[i].test(s) } with reference counts
+
+
+================================================================================
+# FUNCTIONS
+
+## resize()  (lines 39–43)
+
+### Signature
+    void resize(uint32_t n)
+
+### Called By
+    llama_kv_cache constructor (llama-kv-cache.cpp line 32):
+        cells.resize(kv_size)
+
+### Line-by-line:
+Line 40: pos.resize(n)     — n slots, all initialized to 0 by vector default
+Line 41: seq.resize(n)     — n bitsets, all bits 0
+Line 42: reset()           — sets all pos[i] = -1, clears used and seq_pos
+
+WHY CALL RESET AFTER RESIZE:
+    pos.resize(n) initializes to 0, not -1. reset() corrects this.
+    Also clears the used set and seq_pos maps (in case resize is called
+    on an already-used cells object during reinitialization).
+
+
+## reset()  (lines 27–35)
+
+### Signature
+    void reset()
+
+### Called By
+    resize() — initial setup
+    llama_kv_cache::clear(data=false) (llama-kv-cache.cpp line 122):
+        cells.reset()
+
+### Line-by-line:
+Lines 27–30: For each slot i: pos[i] = -1; seq[i].reset() (all bits to 0).
+Line 31: used.clear() — no occupied slots.
+Lines 32–34: For each sequence s: seq_pos[s].clear() — no positions tracked.
+
+WHY TWO SEPARATE CLEARS:
+    pos/seq need per-element reset. used and seq_pos are collections that can
+    be bulk-cleared. The two loops cannot be combined without iterating twice.
+
+
+## is_empty()  (lines 45–48)
+
+### Signature
+    bool is_empty(uint32_t i) const
+
+### Called By
+    llama_kv_cache::find_slot() — scans for empty slots
+    llama_kv_cache::apply_ubatch() — checks before overwriting
+
+### Line-by-line:
+Line 47: assert(i < pos.size()) — bounds check.
+Line 48: return pos[i] == -1   — sentinel value for empty.
+
+WHY -1 AS SENTINEL:
+    llama_pos is int32_t. Valid positions are non-negative. -1 is the
+    natural "invalid" value. Avoids an extra boolean array.
+
+
+## cp()  (lines 68–76)
+
+### Signature
+    llama_kv_cells cp(const std::vector<uint32_t> & idxs) const
+
+### Called By
+    llama_kv_cache::prepare() (llama-kv-cache.cpp line 305):
+        states.push_back({ sinfo, head, cells.cp(sinfo.idxs) })
+
+### Purpose
+Sparse snapshot: copy only the slots at idxs[] into a new cells object.
+The snapshot object has idxs.size() slots (compact, not full-size).
+Used to save state before a speculative apply, then restore on rollback.
+
+### Line-by-line:
+Line 69: llama_kv_cells res
+Line 70: res.resize(idxs.size())     — compact: only as many slots as indices
+Lines 71–75: For j in 0..idxs.size():
+    res.pos[j] = pos[idxs[j]]       — copy position from slot idxs[j]
+    res.seq[j] = seq[idxs[j]]       — copy sequence bitmask from slot idxs[j]
+Line 76: return res
+
+WHY SPARSE: Snapshots only the slots being modified. Snapshotting the full
+cells (kv_size slots) per microbatch would be O(kv_size) per speculation step.
+Sparse is O(n_tokens).
+
+NOTE: The snapshot does NOT copy `used` or `seq_pos` — those are rebuilt by
+set() when the snapshot is restored.
+
+
+## set()  (lines 79–94)
+
+### Signature
+    void set(const std::vector<uint32_t> & idxs, const llama_kv_cells & other)
+
+### Called By
+    llama_kv_cache::prepare() rollback loop (llama-kv-cache.cpp lines 311–314):
+        cells.set(it->sinfo.idxs, it->cells_snapshot)
+
+### Purpose
+Restore slots at idxs[] from a snapshot created by cp(). Maintains
+consistency of `used` and `seq_pos` during restore.
+
+### Line-by-line:
+Line 80: assert(idxs.size() == other.pos.size())  — snapshot size must match
+
+Lines 81–93: For j in 0..idxs.size():
+    Line 82: idx = idxs[j]                     — target slot in this->cells
+
+    Lines 84–85: Update `used` set.
+        If was occupied (pos[idx] != -1) and will become empty → erase from used.
+        If was empty and will become occupied → insert into used.
+        (Snapshot pos[j] tells us the target state.)
+
+    Lines 88–89: Remove current position from seq_pos index.
+        if (pos[idx] != -1) seq_pos_rm(idx)
+        seq_pos_rm iterates seq[idx] and decrements seq_pos[s][pos[idx]] for
+        each set bit s. (Or erases if count reaches 0.)
+
+    Lines 90–91: Restore from snapshot.
+        pos[idx] = other.pos[j]
+        seq[idx] = other.seq[j]
+
+    Lines 92–93: Add new position to seq_pos index.
+        if (pos[idx] != -1) seq_pos_add(idx)
+        seq_pos_add iterates seq[idx] (now restored) and increments counts.
+
+WHY ORDER MATTERS: Must remove old position before overwriting pos[idx].
+Otherwise seq_pos_rm reads the new pos but decrements the wrong count.
+
+
+## rm()  (lines 99–107)
+
+### Signature
+    void rm(uint32_t i)
+
+### Called By
+    llama_kv_cache::seq_rm() when seq_id == -1 (remove all sequences)
+    llama_kv_cache::apply_ubatch() when overwriting an occupied slot
+
+### Purpose
+Unconditionally remove slot i from all sequences.
+
+### Line-by-line:
+Lines 100–101: Asserts slot is non-empty.
+Line 103: seq_pos_rm(i)    — remove pos[i] from seq_pos for all sequences in seq[i]
+Line 104: seq[i].reset()   — clear sequence bitmask
+Line 105: pos[i] = -1      — mark empty
+Line 106: used.erase(i)    — remove from occupancy set
+
+
+## seq_rm()  (lines 111–126)
+
+### Signature
+    bool seq_rm(uint32_t i, llama_seq_id seq_id)
+
+### Returns true if the slot is now empty (no more sequences).
+
+### Called By
+    llama_kv_cache::seq_rm() when removing a specific sequence from cells
+
+### Line-by-line:
+Lines 112–115: Asserts: i in bounds, seq[i].test(seq_id) (actually has it),
+    pos[i] != -1 (slot occupied), seq_id >= 0.
+
+Line 117: seq[i].reset(seq_id)         — remove this sequence from the bitmask
+Line 118: seq_pos_dec(seq_id, pos[i])  — decrement position's reference count
+
+Lines 120–125: If seq[i].none() (no sequences left):
+    pos[i] = -1      — mark empty
+    used.erase(i)    — remove from occupancy set
+    return true      — slot is now free
+
+Line 126: return false   — slot still occupied by other sequences
+
+
+## seq_add()  (lines 144–151)
+
+### Signature
+    void seq_add(uint32_t i, llama_seq_id seq_id)
+
+### Called By
+    llama_kv_cache::seq_cp() — adds destination sequence to shared slots
+    llama_kv_cache::apply_ubatch() — adds sequence IDs to newly-occupied slots
+
+### Purpose
+Mark an occupied slot as also belonging to seq_id (prefix sharing).
+Does NOT write any tensor data — the K/V values are already in the slot.
+
+### Line-by-line:
+Lines 145–148: Asserts: i in bounds, pos[i] != -1 (occupied), seq[i] bit NOT set.
+    The "not already set" check prevents double-counting in seq_pos.
+
+Line 149: seq[i].set(seq_id)           — add sequence to bitmask
+Line 150: seq_pos_inc(seq_id, pos[i])  — increment position's reference count
+
+
+## pos_set()  (lines 193–200)
+
+### Signature
+    void pos_set(uint32_t i, llama_pos p)
+
+### Called By
+    llama_kv_cache::apply_ubatch() for each new token:
+        cells.pos_set(idx, ubatch.pos[i])
+        cells.seq_add(idx, ubatch.seq_id[i][s])
+
+### Purpose
+Initialize an empty slot with its position. Must be called before seq_add.
+
+### Line-by-line:
+Lines 194–196: Asserts: i in bounds, pos[i] == -1 (empty), seq[i].none() (empty).
+Line 198: pos[i] = p      — write position
+Line 199: used.insert(i)  — mark occupied in the set
+
+
+## used_max_p1()  (lines 58–60)
+
+### Signature
+    uint32_t used_max_p1() const
+
+### Called By
+    llama_kv_cache::get_n_kv() (llama-kv-cache.cpp line 333):
+        std::min(cells.size(), std::max(n_pad_cur, GGML_PAD(cells.used_max_p1(), n_pad_cur)))
+
+### Purpose
+Returns the index PAST the highest-indexed occupied slot.
+Determines the minimum attention window: we only need n_kv >= max_slot+1
+to cover all occupied slots.
+
+### Line-by-line:
+Line 60: return used.empty() ? 0 : *used.rbegin() + 1
+    *used.rbegin() = last element of the sorted set = highest occupied index.
+    +1 converts "last index" to "count needed to include it."
+
+WHY CRITICAL: The attention mask is [n_kv, n_tokens]. Making n_kv as small
+as possible reduces QK^T computation and memory by not attending over slots
+that are certainly empty (past the highest occupied slot). But n_kv must be
+rounded up to n_pad (≥ 256) to keep the tensor shape constant across decode
+steps for graph reuse.
+
+
+## set_input_kq_mask() interaction (kq_mask logic)
+
+The attention mask is computed in llama_kv_cache::set_input_kq_mask() using:
+    is_empty(j)   — slot j has no data (mask to -inf)
+    seq_has(j, seq_id)  — slot j belongs to this token's sequence (or not)
+    pos_get(j) <= pos_i  — causal: only attend to past/current positions
+
+These three functions together define the exact set of cache slots visible
+to each output token in each microbatch.
+
+
+================================================================================
+# CALL GRAPH
+
+## Incoming
+    llama_kv_cache::clear()              → cells.reset()
+    llama_kv_cache constructor           → cells.resize(kv_size)
+    llama_kv_cache::find_slot()          → cells.is_empty(cur)
+                                          → cells.get_used()
+    llama_kv_cache::apply_ubatch()       → cells.is_empty(), cells.rm()
+                                          → cells.pos_set(), cells.seq_add()
+    llama_kv_cache::prepare()            → cells.cp(sinfo.idxs)
+                                          → cells.set(sinfo.idxs, snapshot)
+    llama_kv_cache::seq_rm()             → cells.pos_in(), cells.seq_has()
+                                          → cells.seq_rm(), cells.rm()
+    llama_kv_cache::seq_cp()             → cells.pos_in(), cells.seq_has()
+                                          → cells.seq_add()
+    llama_kv_cache::get_n_kv()           → cells.size(), cells.used_max_p1()
+    llama_kv_cache::set_input_kq_mask()  → cells.is_empty(), cells.seq_has()
+                                          → cells.pos_get()
+    llama_kv_cache::seq_pos_min/max()    → cells.seq_pos_min/max()
+
+## Outgoing
+    None — llama_kv_cells has no external dependencies beyond llama.h
+
+
+================================================================================
+# DATA FLOW
+
+Slot allocation (per token per microbatch):
+    slot index i (from find_slot)
+        ↓ pos_set(i, ubatch.pos[t])
+    pos[i] = position of token t
+    used.insert(i)
+        ↓ seq_add(i, ubatch.seq_id[t][s])  [for each sequence s]
+    seq[i].set(s)
+    seq_pos[s][pos[i]]++
+
+Prefix sharing (seq_cp):
+    All slots owned by seq_src in [p0, p1)
+        ↓ seq_add(i, seq_dst)
+    seq[i] now has both seq_src and seq_dst bits set
+    seq_pos[seq_dst][pos[i]]++
+    (No K/V data copied — both sequences read the same tensor rows)
+
+Slot eviction (seq_rm with specific seq_id):
+    slot i where seq_has(i, seq_id) and pos_in(i, p0, p1)
+        ↓ seq_rm(i, seq_id) → returns true if last sequence
+    seq[i].reset(seq_id)
+    seq_pos[seq_id][pos[i]]--
+    If seq[i].none(): pos[i] = -1, used.erase(i)
+
+Attention mask generation (set_input_kq_mask):
+    For each output token i and each cache slot j:
+        visible = !is_empty(j) && seq_has(j, seq_id) && pos_get(j) <= pos_i
+        data[i * n_kv + j] = visible ? 0.0f : -INFINITY
+
+
+================================================================================
+# SYSTEMS ANALYSIS
+
+WHY BITSET FOR SEQUENCE MEMBERSHIP:
+    LLAMA_MAX_SEQ is typically 64. A std::bitset<64> is exactly 8 bytes.
+    For kv_size=4096 slots: 4096 × 8 = 32 KiB total.
+    Alternatives: vector<bool> (same size but branch-heavy), set<seq_id>
+    (allocation per slot). The bitset gives O(1) set/test/reset with
+    SIMD-friendly iteration in seq_pos_rm/seq_pos_add.
+
+WHY STD::SET FOR `used`:
+    The set gives O(log n) used_min() and used_max_p1() via begin/rbegin.
+    These are called every decode step (for n_kv calculation), so log n
+    cost is worth avoiding an O(kv_size) scan.
+    Alternative: two variables min_used / max_used that update on each
+    operation, but handling deletion correctly is error-prone.
+
+WHY REF-COUNTED SEQ_POS:
+    After seq_cp(A→B), both A and B own slot i at position p.
+    seq_pos[A][p] = 1, seq_pos[B][p] = 1.
+    If A later evicts slot i, seq_pos_dec(A, p) drops A's count to 0 and
+    removes the entry — but B's count remains 1. seq_pos_max(A) no longer
+    includes p. If B also evicts, B's count drops to 0 and is removed.
+    Without ref-counting, a simple remove would corrupt B's position tracking.
+
+SPECULATIVE APPLY + ROLLBACK (prepare()):
+    prepare() calls apply_ubatch() for each microbatch speculatively:
+    it updates cells (marking slots occupied) so find_slot for microbatch[i+1]
+    sees them as taken. After all placements succeed, it ROLLS BACK all changes
+    using set(). The real apply happens in mctx->apply() just before each
+    graph execution.
+    cp() captures only the slots being modified (sparse), not the whole array.
+    This keeps the snapshot cost at O(n_tokens), not O(kv_size).
+
+
+================================================================================
+# END-OF-FILE SUMMARY
+
+## Core Concepts Taught
+1. Slot metadata vs. slot data: cells tracks WHO owns each slot; tensors hold WHAT.
+2. Prefix sharing: seq_add() on an occupied slot — no data copy needed.
+3. Sparse snapshot/restore: cp() + set() for O(n_tokens) speculative undo.
+4. used_max_p1() drives n_kv: attend only over occupied slots (padded to 256).
+5. Reference-counted seq_pos: handles prefix sharing during eviction correctly.
+
+## Critical Functions
+    pos_set() + seq_add()   — slot initialization
+    seq_rm()               — sequence eviction with potential slot release
+    cp() + set()           — speculative apply / rollback for prepare()
+    used_max_p1()          — determines attention window size (n_kv)
+
+## Suggested Next File
+    docs/06_kv_cache.txt — the full KV cache: tensor allocation, slot management, and graph integration

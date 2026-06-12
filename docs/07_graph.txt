@@ -1,0 +1,679 @@
+================================================================================
+FILE: src/llama-graph.h   (153 lines)
+FILE: src/llama-graph.cpp (333 lines)
+================================================================================
+
+# FILE OVERVIEW
+
+## Purpose
+
+llama-graph constructs the ggml compute graph (DAG of tensor operations) for
+one forward pass of the transformer. Building the graph is separate from
+executing it: this file describes WHAT to compute; the ggml backend scheduler
+decides WHERE and in WHAT ORDER based on device availability.
+
+Three responsibilities:
+  1. llm_graph_result — owns the graph context and output tensor handles.
+  2. llm_graph_context — the builder: contains all helpers for appending ops.
+  3. build_transformer() — the complete forward pass: embedding → layers → logits.
+  4. build_attn_mha() — scaled dot-product multi-head attention (flash or scalar).
+
+## Architectural Context
+
+    llama_context::build_graph(ubatch, mctx)
+        ↓
+    model.build_graph(gparams)
+        ↓ virtual dispatch
+    llama_model_tiny::build_arch_graph(gparams)
+        ↓ constructor
+    graph(model, params)   : llm_graph_context(params)
+        ↓ constructor body
+    build_transformer(model)
+        ↓
+    for each layer: build_attn_mha(Q, K, V, mask)
+        ↓
+    returns gf (ggml_cgraph *)
+        ↓ back in llama_context::build_graph
+    ggml_backend_sched_alloc_graph(sched, gf)   — assigns ops to CPU/GPU
+    gf_res->set_inputs(&ubatch, mctx)           — write runtime data
+    execute_graph(gf, batched)
+
+## Dependencies
+
+### Included By
+    llama-model.h      — build_graph uses llm_graph_params
+    llama-context.h    — holds llm_graph_result_ptr gf_res
+
+### Depends On
+    llama-batch.h      — llama_ubatch (ubatch field in llm_graph_context)
+    llama-hparams.h    — llama_hparams (n_embd, n_layer, etc.)
+    llama-cparams.h    — llama_cparams (n_ctx, flash_attn, offload_kqv)
+    llama-kv-cache.h   — llama_kv_cache_context * mctx
+    llama-model.h      — llama_model (weights), llama_layer
+    llama-impl.h       — not directly, but included transitively
+    ggml-cpp.h         — ggml_context_ptr, ggml_cgraph
+
+### Runtime Relationships
+    llm_graph_result is owned by llama_context (reused across decode calls).
+    llm_graph_context is transient: created per decode call, destroyed after build.
+    The built graph (gf) references weight tensors in the model and K/V tensors
+    in the cache — both must outlive the graph execution.
+
+
+================================================================================
+# TYPES
+
+## struct llm_graph_inputs  (llama-graph.h lines 36–41)
+
+Handles to the four "input" tensor nodes in the compute graph.
+Input tensors are written by set_inputs() before each execution.
+
+    ggml_tensor * tokens       = nullptr;  // I32 [n_tokens]        — token IDs
+    ggml_tensor * kv_idxs     = nullptr;  // I64 [n_tokens]        — slot indices
+    ggml_tensor * kq_mask_f32 = nullptr;  // F32 [n_kv, n_tokens]  — causal mask
+    ggml_tensor * kq_mask      = nullptr;  // same tensor (FA: will be cast to F16)
+
+WHY FOUR POINTERS FOR THREE LOGICAL INPUTS:
+kq_mask_f32 and kq_mask both point to the same tensor for scalar attention.
+For flash attention, build_transformer adds a cast node:
+    kq_mask = ggml_cast(ctx0, kq_mask_f32, GGML_TYPE_F16)
+The F16 cast is itself a graph node; kq_mask now points to the cast output.
+set_inputs() writes into kq_mask_f32 (always F32, always host-accessible).
+The graph reads kq_mask (which may be F32 or F16 depending on mode).
+
+
+## struct llm_graph_params  (llama-graph.h lines 46–57)
+
+Bundle of everything build_transformer() needs. Created by
+llama_context::make_graph_params() and passed to model.build_graph().
+
+    llama_hparams hparams;       — transformer shape (n_embd, n_layer, etc.)
+    llama_cparams cparams;       — context config (n_ctx, flash_attn, etc.)
+    llama_ubatch  ubatch;        — intentional VALUE COPY
+    ggml_backend_sched_t sched;  — scheduler (for tensor→backend pinning)
+    ggml_backend_t backend_cpu;  — CPU backend (for !offload_kqv path)
+    const llama_kv_cache_context * mctx;  — slot info + cache access
+    llm_graph_result * res;      — output: the graph + handles
+
+WHY VALUE COPY OF UBATCH:
+llm_graph_params may outlive the call site. The params struct is built on
+the stack in make_graph_params() and passed by value to build_graph(). The
+ubatch inside it holds a shared_ptr<data_t>, so the copy is cheap (shared
+ownership). If it were a reference, the ubatch's lifetime would need to
+match params' lifetime — error-prone.
+
+
+## struct llm_graph_result  (llama-graph.h lines 72–96)
+
+Owns the ggml compute context and graph. One instance per llama_context,
+reused across all decode calls. reset() clears and reinitializes for each step.
+
+    llm_graph_inputs inputs;         — handles to input tensor nodes
+    ggml_tensor * t_inp_tokens;      — alias for inputs.tokens
+    ggml_tensor * t_logits;          — the final output tensor
+
+    ggml_context_ptr     ctx_compute; — ggml_context for graph op nodes
+    std::vector<uint8_t> buf_compute_meta; — backing store for ctx_compute
+    ggml_cgraph *        gf;          — the compute graph (DAG)
+    int64_t              max_nodes;   — pre-calculated upper bound
+
+LIFETIME DESIGN:
+    buf_compute_meta: pre-allocated to hold max_nodes op descriptors.
+    ctx_compute: initialized from buf_compute_meta (ggml uses this as an arena).
+    gf: a pointer into ctx_compute's arena (ggml_new_graph_custom).
+    All three are invalidated and reallocated by reset() on each decode step.
+    The reset cost is one ggml_init (memset of buf_compute_meta).
+
+
+## struct llm_graph_context  (llama-graph.h lines 108–153)
+
+The graph builder. One instance per decode call, constructed from llm_graph_params.
+After construction its only public entry points are build_transformer and build_attn_mha.
+Destroyed after build_transformer returns.
+
+KEY MEMBERS:
+    const llama_hparams & hparams;   — transformer shape
+    const llama_cparams & cparams;   — context config
+    const llama_ubatch  & ubatch;    — current microbatch (reference into params copy)
+    int64_t n_embd;                  — cached from hparams (avoids dereference)
+    int64_t n_layer;
+    int64_t n_ctx;                   — user's context window size
+    int64_t n_head;
+    int64_t n_embd_head;             — head dimension = n_embd / n_head
+    float   norm_rms_eps;
+    int64_t n_tokens;                — from ubatch.n_tokens
+    ggml_backend_sched_t sched;      — for tensor→backend assignments
+    ggml_backend_t backend_cpu;      — host backend for !offload_kqv
+    const llama_kv_cache_context * mctx;
+    llm_graph_result * res;
+    ggml_context * ctx0;             — alias → res->ctx_compute.get()
+    ggml_cgraph  * gf;              — alias → res->gf
+
+The aliases ctx0 and gf avoid res-> in every ggml call.
+
+
+================================================================================
+# FUNCTIONS
+
+## llm_graph_result::llm_graph_result()  (llama-graph.cpp lines 28–30)
+
+    explicit llm_graph_result(int64_t max_nodes) : max_nodes(max_nodes) { reset(); }
+
+Constructor delegates to reset() immediately — no separate init phase.
+
+
+## llm_graph_result::reset()  (llama-graph.cpp lines 32–49)
+
+### Signature
+    void llm_graph_result::reset()
+
+### Called By
+    Constructor, llama_context::build_graph() (line 481), reserve_scheduler() (line 198)
+
+### Purpose
+Clear all state and pre-allocate a fresh ggml context + graph for one decode step.
+
+### Line-by-line:
+
+Line 33: inputs = {}          — zero all input tensor pointers
+Line 34: t_inp_tokens = nullptr
+Line 35: t_logits = nullptr
+
+Lines 37–39: buf_compute_meta.resize(...)
+    Size = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false)
+    This is the memory ggml needs to store max_nodes op descriptors and the graph structure.
+    vector::resize (not reserve) zero-initializes, which ggml's arena allocator expects.
+
+Lines 41–45: ggml_init_params p = { buf_compute_meta.size(), buf_compute_meta.data(), true }
+    mem_size   = pre-calculated size
+    mem_buffer = buf_compute_meta.data() — ggml uses this as its arena
+    no_alloc   = true — tensors in this context are graph nodes, not allocated data
+
+    ctx_compute.reset(ggml_init(p))
+    ggml_init with an external buffer: ggml treats buf_compute_meta as a fixed-size
+    slab and suballocates from it. No further malloc during graph build.
+
+Line 48: gf = ggml_new_graph_custom(ctx_compute.get(), max_nodes, false)
+    Creates an empty DAG with capacity for max_nodes. The graph structure
+    itself (node array + leaf array) is allocated from ctx_compute's arena.
+
+
+## llm_graph_result::set_inputs()  (llama-graph.cpp lines 55–69)
+
+### Signature
+    void llm_graph_result::set_inputs(
+        const llama_ubatch * ubatch,
+        const llama_kv_cache_context * mctx,
+        bool causal_attn)
+
+### Called By
+    llama_context::build_graph() (llama-context.cpp line 496):
+        gf_res->set_inputs(&ubatch, mctx, cparams.causal_attn)
+
+### Purpose
+After ggml_backend_sched_alloc_graph() has placed tensors on devices and
+given each input tensor a host-accessible buffer, write the actual runtime
+values into those buffers.
+
+### Line-by-line:
+
+Lines 61–62: Write token IDs into inputs.tokens.
+    ggml_backend_tensor_set(inputs.tokens, ubatch->token, 0,
+        ubatch->n_tokens * ggml_element_size(inputs.tokens))
+    element_size for I32 = 4 bytes.
+    ggml_backend_tensor_set: for CPU backend, memcpy; for GPU, not needed
+    because input tensors are marked as inputs (kept on host).
+
+Line 65: mctx->set_input_kv_idxs(inputs.kv_idxs, ubatch)
+    Writes I64 slot indices: kv_idxs[i] = sinfos[i_cur].idxs[i].
+
+Line 68: mctx->set_input_kq_mask(inputs.kq_mask_f32, ubatch, causal_attn)
+    Writes F32 attention mask: 0.0f or -INFINITY per (token, slot) pair.
+
+
+## llm_graph_result::set_outputs()  (llama-graph.cpp lines 71–75)
+
+    void llm_graph_result::set_outputs() {
+        if (t_logits) ggml_set_output(t_logits);
+    }
+
+Called by llama_model::build_graph() after build_arch_graph() returns.
+ggml_set_output marks t_logits so the scheduler retains it in host-accessible
+memory after compute. Without this, the scheduler might leave t_logits on GPU
+and it would be inaccessible after execution.
+
+
+## llm_graph_context constructor  (llama-graph.cpp lines 81–98)
+
+### Signature
+    llm_graph_context::llm_graph_context(const llm_graph_params & params)
+
+### Called By
+    llama_model_tiny::graph constructor (tiny_model.cpp line 176):
+        : llm_graph_context(params)
+
+### Purpose
+Unpack all frequently-used fields from params into direct member variables.
+This reduces indirection during build_transformer.
+
+### Line-by-line:
+
+Lines 82–98: Member initializer list.
+    hparams     = params.hparams
+    cparams     = params.cparams
+    ubatch      = params.ubatch   — reference into params' value copy
+    n_embd      = hparams.n_embd
+    n_layer     = hparams.n_layer
+    n_ctx       = cparams.n_ctx
+    n_head      = hparams.n_head()       — derived: n_embd / head_dim
+    n_embd_head = hparams.n_embd_head()  — head_dim = n_embd / n_head
+    norm_rms_eps= hparams.f_norm_rms_eps
+    n_tokens    = ubatch.n_tokens
+    sched       = params.sched
+    backend_cpu = params.backend_cpu
+    mctx        = params.mctx
+    res         = params.res
+    ctx0        = res->ctx_compute.get()  — alias
+    gf          = res->gf                 — alias
+
+
+## build_attn_mha()  (llama-graph.cpp lines 112–160)
+
+### Signature
+    ggml_tensor * llm_graph_context::build_attn_mha(
+        ggml_tensor * q,
+        ggml_tensor * k,
+        ggml_tensor * v,
+        ggml_tensor * kq_mask,
+              float   kq_scale,
+                int   il) const
+
+### Called By
+    build_transformer() (line 289):
+        cur = build_attn_mha(Q, K_full, V_full, kq_mask, kq_scale, il)
+
+### Inputs
+    q:        [head_dim, n_head, n_tokens]  — current token queries
+    k:        [head_dim, n_head, n_kv]      — full key cache view
+    v:        [head_dim, n_head, n_kv]      — full value cache view
+    kq_mask:  [n_kv, n_tokens] F32          — causal attention mask
+    kq_scale: 1.0/sqrt(head_dim)            — scaling factor
+    il:       layer index (for tensor→backend assignment in !offload path)
+
+### Returns
+    [n_embd, n_tokens] — attention output (n_embd = head_dim * n_head)
+
+### Line-by-line:
+
+Lines 122–124: Permute Q, K, V.
+    q = ggml_permute(ctx0, q, 0, 2, 1, 3)
+    Permutation (0,2,1,3) maps [head_dim, n_head, n_tokens, 1] to
+    [head_dim, n_tokens, n_head, 1].
+    Why: for multi-head batch matmul, we want each head's Q/K/V contiguous
+    along the last (batch) dimension. After permute, head_dim and n_tokens
+    are the inner dims; n_head is the outer batch dim.
+
+Lines 128–157: Two paths based on cparams.flash_attn.
+
+FLASH ATTENTION PATH (lines 128–138):
+    Line 131: if F32 K: cast to F16 — flash_attn_ext requires F16
+    Line 132: if F32 V: cast to F16 — same
+    Line 133: mask_f16 = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16)
+        The F16 cast is a graph node — done by the GPU in the fused kernel.
+
+    Line 135: cur = ggml_flash_attn_ext(ctx0, q, k, v, mask_f16, kq_scale, 0.0f, 0.0f)
+        Fused flash attention: computes Q·K^T/scale + mask → softmax → ·V
+        in one kernel pass. O(n_tokens × n_kv) memory instead of
+        O(n_tokens × n_kv × n_head) for the naïve intermediate.
+        The last two 0.0f args: logit_softcap and max_bias (unused here).
+
+    Line 136: ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32)
+        Use F32 accumulation internally even though I/O is F16. Prevents
+        precision loss in the softmax computation.
+
+    Line 138: cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3])
+        After FA: shape is [head_dim, n_tokens, n_head, 1].
+        Reshape to [n_embd, n_tokens] = [head_dim*n_head, n_tokens*1].
+        Conceptually: concatenate all heads' outputs per token.
+
+SCALAR ATTENTION PATH (lines 139–156):
+    Line 141: kq = ggml_mul_mat(ctx0, k, q)
+        After permute: k is [head_dim, n_kv, n_head], q is [head_dim, n_tokens, n_head].
+        ggml_mul_mat(A, B) = A^T · B for each head:
+            k^T shape [n_kv, head_dim] × q shape [head_dim, n_tokens] = [n_kv, n_tokens]
+        Per head result: [n_kv, n_tokens] → total [n_kv, n_tokens, n_head].
+        This is the QK^T score matrix.
+
+    Line 142: ggml_mul_mat_set_prec(kq, GGML_PREC_F32)
+        Use F32 for the score accumulation to avoid precision loss.
+
+    Line 143: kq = ggml_soft_max_ext(ctx0, kq, kq_mask, kq_scale, 0.0f)
+        Apply scale (÷ sqrt(head_dim)) and mask (+kq_mask, -inf → weight 0),
+        then softmax along n_kv dimension. Output same shape, sum-to-1 per row.
+
+    Lines 147–148: Transpose V for matmul.
+        v = ggml_cont(ctx0, ggml_transpose(ctx0, v))
+        After permute: v is [head_dim, n_kv, n_head].
+        Transpose: [n_kv, head_dim, n_head].
+        ggml_cont: materializes the transpose (makes it contiguous in memory).
+        WHY: ggml_mul_mat(v_t, kq) = v_t^T · kq = v · kq.
+            v_t^T shape [head_dim, n_kv] × kq shape [n_kv, n_tokens] = [head_dim, n_tokens].
+
+    Line 149: kqv = ggml_mul_mat(ctx0, v, kq)
+        v: [n_kv, head_dim, n_head] (transposed)
+        kq: [n_kv, n_tokens, n_head]
+        mul_mat: v^T · kq = [head_dim, n_tokens, n_head]
+
+    Line 150: cur = ggml_permute(ctx0, kqv, 0, 2, 1, 3)
+        Permute (0,2,1,3): [head_dim, n_tokens, n_head] → [head_dim, n_head, n_tokens].
+
+    Line 151: cur = ggml_cont_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3])
+        Reshape to [n_embd, n_tokens]. Same as flash attn output.
+
+    Lines 153–155: !offload_kqv → pin cur to CPU backend.
+        ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu)
+        When KQV is not offloaded, forces the attention output to stay on CPU.
+        Subsequent operations inherit backend from their inputs.
+
+Line 158: ggml_build_forward_expand(gf, cur)
+    Register cur as a graph output node. ggml traces backward from cur to
+    find all dependency nodes and adds them to gf if not already present.
+
+Line 159: return cur
+
+
+## build_transformer()  (llama-graph.cpp lines 189–332)
+
+### Signature
+    void llm_graph_context::build_transformer(const llama_model & model)
+
+### Called By
+    llama_model_tiny::graph::graph() constructor (tiny_model.cpp line 177)
+
+### Purpose
+Construct the full decoder forward pass DAG. After this returns, res->gf
+contains every op node from embedding lookup to logits output.
+
+### Line-by-line walkthrough:
+
+── 1. Token embedding (lines 197–203) ──────────────────────────────────────────
+
+Line 197: tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens)
+    Allocate a graph node for the I32 token ID input.
+    No data yet — filled by set_inputs() before execution.
+
+Line 198: ggml_set_input(tokens)
+    Marks as input: scheduler keeps buffer on host, accessible for writing.
+
+Lines 199–200: res->inputs.tokens = tokens; res->t_inp_tokens = tokens
+    Store handle for set_inputs() to find the tensor by pointer.
+
+Line 202: cur = ggml_get_rows(ctx0, model.tok_embd, tokens)
+    Embedding lookup: cur[i] = tok_embd[tokens[i]].
+    tok_embd shape: [n_embd, n_vocab]. tokens shape: [n_tokens].
+    Result: [n_embd, n_tokens]. Each column is one token's embedding vector.
+
+Line 203: ggml_build_forward_expand(gf, cur)
+    Add the embedding lookup and its dependency (tok_embd, tokens) to gf.
+
+── 2. KV cache input nodes (lines 216–233) ─────────────────────────────────────
+
+Line 216: n_kv = mctx->get_n_kv()
+    The attention window size: how many cache slots to expose.
+    Set by mctx->apply() earlier in the decode step.
+
+Line 220: kv_idxs = mctx->build_input_kv_idxs(ctx0, ubatch)
+    Allocate I64 [n_tokens] input tensor node for slot indices.
+    Values filled by set_inputs → set_input_kv_idxs.
+
+Lines 225–228: kq_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_kv, n_tokens, 1, 1)
+    F32 [n_kv, n_tokens] attention mask.
+    4D with extra 1s because ggml_flash_attn_ext requires 4D tensors.
+    ggml_set_input + ggml_set_name("kq_mask") for debugging.
+    res->inputs.kq_mask_f32 = kq_mask
+    res->inputs.kq_mask     = kq_mask  (same; FA may replace with F16 cast)
+
+Line 233: kq_scale = 1.0f / sqrtf((float)n_embd_head)
+    Standard scaled dot-product attention scale factor.
+    Prevents dot products from growing too large for softmax.
+    Example: n_embd_head=32 → scale = 1/sqrt(32) ≈ 0.177.
+
+── 3. Transformer layer loop (lines 237–315) ────────────────────────────────────
+
+For each layer il in 0..n_layer-1:
+
+Pre-attention RMSNorm (lines 247–249):
+    residual = cur                          — save for later residual add
+    cur = ggml_rms_norm(ctx0, cur, norm_rms_eps)
+    cur = ggml_mul(ctx0, cur, layer.attn_norm)
+        RMSNorm(x) = x / rms(x) × scale_weight
+        ggml_rms_norm: x / sqrt(mean(x²) + ε)   output shape = [n_embd, n_tokens]
+        ggml_mul: element-wise × scale weight    [n_embd] broadcasts to [n_embd, n_tokens]
+
+Q, K, V projections (lines 260–272):
+    Q = ggml_mul_mat(ctx0, layer.wq, cur)
+        wq: [n_embd, n_embd]. cur: [n_embd, n_tokens].
+        mul_mat(A, B) = A^T × B: wq^T [n_embd, n_embd] × cur [n_embd, n_tokens]
+        Result: [n_embd, n_tokens]. Each column = one token's query vector.
+    K, V: identical projections with wk, wv.
+
+    Q = ggml_reshape_3d(ctx0, Q, n_embd_head, n_head, n_tokens)
+        Reshape [n_embd, n_tokens] to [head_dim, n_head, n_tokens].
+        Splits the flat n_embd dimension into separate head dimension + head count.
+
+    ggml_build_forward_expand(gf, Q), K, V
+        Explicitly add Q/K/V to the graph BEFORE the KV cache scatter nodes.
+        This enforces the computation order: Q/K/V must be computed before
+        they can be written to the cache.
+
+KV cache update (lines 279–283):
+    ggml_build_forward_expand(gf, mctx->cpy_k(ctx0, K, kv_idxs, il))
+    ggml_build_forward_expand(gf, mctx->cpy_v(ctx0, V, kv_idxs, il))
+        cpy_k: ggml_set_rows(k_cache, K_flat, kv_idxs) — scatter K into cache
+        cpy_v: same for V.
+        After execution: cache slots kv_idxs[i] contain the new K/V vectors.
+
+    K_full = mctx->get_k(ctx0, il)   — view [head_dim, n_head, n_kv]
+    V_full = mctx->get_v(ctx0, il)   — view [head_dim, n_head, n_kv]
+        These are views of the FULL cache (n_kv slots), including current tokens.
+        Attention reads all of them; kq_mask filters visibility.
+
+Attention (line 289):
+    cur = build_attn_mha(Q, K_full, V_full, kq_mask, kq_scale, il)
+    Returns [n_embd, n_tokens].
+
+Output projection (line 292):
+    cur = ggml_mul_mat(ctx0, layer.wo, cur)
+    wo: [n_embd, n_embd]. Maps attention output back to hidden dimension.
+    (With n_head heads and head_dim = n_embd/n_head, the attention output
+    is already n_embd — wo is the mixing projection that combines heads.)
+
+Residual connection (line 295):
+    cur = ggml_add(ctx0, cur, residual)
+    Adds the pre-norm hidden state back. This is the "attention residual."
+    Gradient flows unimpeded through the addition for stable training.
+
+Pre-FFN RMSNorm (lines 298–300):
+    residual = cur
+    cur = ggml_rms_norm(ctx0, cur, norm_rms_eps)
+    cur = ggml_mul(ctx0, cur, layer.ffn_norm)
+
+SwiGLU FFN (lines 309–311):
+    gate = ggml_silu(ctx0, ggml_mul_mat(ctx0, layer.ffn_gate, cur))
+        ffn_gate: [n_embd, n_ff]. cur: [n_embd, n_tokens].
+        mul_mat: cur [n_tokens, n_embd] × ffn_gate [n_embd, n_ff] = [n_ff, n_tokens]
+        silu(x) = x × sigmoid(x): element-wise, same shape [n_ff, n_tokens].
+
+    up = ggml_mul_mat(ctx0, layer.ffn_up, cur)
+        Same shape [n_ff, n_tokens]. The "value" branch of the gate.
+
+    cur = ggml_mul_mat(ctx0, layer.ffn_down, ggml_mul(ctx0, gate, up))
+        ggml_mul: element-wise (gate ⊙ up) — the gating operation. [n_ff, n_tokens]
+        ffn_down: [n_ff, n_embd]. mul_mat result: [n_embd, n_tokens].
+        Projects back to hidden dimension.
+
+    WHY SwiGLU vs ReLU FFN: SwiGLU(gate, up) = silu(gate) ⊙ up is the
+    standard modern FFN. Two parallel projections instead of one give the
+    model more expressivity. silu has smoother gradients than ReLU.
+
+FFN residual (line 314):
+    cur = ggml_add(ctx0, cur, residual)
+
+── 4. Final RMSNorm (lines 318–319) ──────────────────────────────────────────
+
+    cur = ggml_rms_norm(ctx0, cur, norm_rms_eps)
+    cur = ggml_mul(ctx0, cur, model.output_norm)
+
+── 5. Logits projection (lines 328–331) ─────────────────────────────────────
+
+    cur = ggml_mul_mat(ctx0, model.output, cur)
+        model.output: [n_embd, n_vocab].
+        cur: [n_embd, n_tokens].
+        Result: [n_vocab, n_tokens].
+        Each column is the unnormalized logit distribution for one input token.
+        "Unnormalized" means softmax is not applied — apply it externally to
+        get probabilities, or use argmax directly for greedy decoding.
+
+    ggml_build_forward_expand(gf, cur)
+    res->t_logits = cur
+        Store the logit tensor handle for set_outputs() to mark it.
+
+
+================================================================================
+# CALL GRAPH
+
+## Incoming
+    llama_model_tiny::build_arch_graph()
+        → graph(model, params)            ← constructor chain
+    llama_context::build_graph()
+        → model.build_graph(gparams)
+            → build_arch_graph(gparams)  [virtual]
+    llama_context::reserve_scheduler()
+        → same chain with dummy ubatch
+
+## Outgoing (from build_transformer)
+    ggml_new_tensor_1d/4d       — input node allocation
+    ggml_set_input              — mark as runtime-writable
+    ggml_get_rows               — embedding lookup
+    ggml_rms_norm               — RMSNorm (normalize only)
+    ggml_mul                    — element-wise scale (RMSNorm weight)
+    ggml_mul_mat                — matrix multiply (Q/K/V/O projections, FFN)
+    ggml_reshape_3d             — split n_embd into [head_dim, n_head]
+    ggml_permute                — reorder dimensions for batch matmul
+    ggml_add                    — residual connections
+    ggml_silu                   — SwiGLU gating activation
+    ggml_flash_attn_ext         — fused flash attention
+    ggml_soft_max_ext           — scaled + masked softmax (scalar path)
+    ggml_transpose              — V transpose for scalar matmul
+    ggml_cont / ggml_cont_2d    — materialize non-contiguous tensors
+    ggml_cast                   — F32→F16 cast for flash attention mask
+    ggml_build_forward_expand   — add nodes to graph
+    mctx->build_input_kv_idxs  — kv_idxs input node
+    mctx->get_k/get_v           — cache tensor views
+    mctx->cpy_k/cpy_v           — scatter write nodes
+
+
+================================================================================
+# DATA FLOW
+
+Input tensors (written by set_inputs after alloc_graph):
+    tokens[i]          = integer token ID
+    kv_idxs[i]        = cache slot index for token i
+    kq_mask[j, i]     = 0.0 or -inf (attend / block)
+
+Computation flow:
+    tokens
+        ↓ ggml_get_rows(tok_embd)
+    cur [n_embd, n_tokens]        ← dense embeddings
+        ↓ for each layer il:
+    residual = cur
+    cur = RMSNorm(cur, attn_norm)
+    Q = cur @ Wq  [n_embd, n_tokens] → reshape [head_dim, n_head, n_tokens]
+    K = cur @ Wk  → reshape + scatter into cache via cpy_k at kv_idxs slots
+    V = cur @ Wv  → reshape + scatter into cache via cpy_v at kv_idxs slots
+    K_full = get_k()  [head_dim, n_head, n_kv]
+    V_full = get_v()  [head_dim, n_head, n_kv]
+    cur = attention(Q, K_full, V_full, kq_mask)  [n_embd, n_tokens]
+    cur = cur @ Wo       ← output projection
+    cur = cur + residual ← attention residual
+    residual = cur
+    cur = RMSNorm(cur, ffn_norm)
+    gate = silu(cur @ ffn_gate)  [n_ff, n_tokens]
+    up   = cur @ ffn_up          [n_ff, n_tokens]
+    cur  = (gate ⊙ up) @ ffn_down  [n_embd, n_tokens]
+    cur  = cur + residual         ← FFN residual
+    (end of layer loop)
+    cur = RMSNorm(cur, output_norm)
+    logits = cur @ output  [n_vocab, n_tokens]
+
+
+================================================================================
+# SYSTEMS ANALYSIS
+
+BUILD ≠ EXECUTE:
+Every ggml_ call in this file appends an op descriptor to the graph.
+No arithmetic happens here. The graph is a recipe; ggml_backend_sched_
+graph_compute_async() is the cook. This separation allows:
+  - Scheduling: assigning ops to the best available device.
+  - Memory planning: pre-allocating all intermediate buffers.
+  - Graph compilation: some backends (CUDA, Metal) compile the graph to
+    native kernels for faster re-execution.
+
+FLASH VS SCALAR ATTENTION:
+Flash attention (cparams.flash_attn = true by default):
+  - One fused kernel over all heads simultaneously.
+  - O(n_tokens) memory (no materialized QK^T intermediate).
+  - Requires F16 K and V; mask cast to F16.
+  - Available on CUDA, Metal, and modern CPU backends.
+
+Scalar attention (cparams.flash_attn = false):
+  - Separate ops: matmul → softmax → matmul.
+  - O(n_tokens × n_kv) intermediate (the QK^T score matrix).
+  - Works on any ggml backend.
+  - V must be transposed before the final matmul.
+
+PERMUTE PATTERN:
+The [head_dim, n_head, n_tokens] → [head_dim, n_tokens, n_head] permute
+is necessary because ggml_mul_mat interprets the last two dimensions as the
+batch dimensions. Permuting puts n_head last, making it the batch dim.
+After the attention computation, we permute back to [head_dim, n_head, n_tokens]
+before reshaping to [n_embd, n_tokens].
+
+FORCED GRAPH ORDERING (build_forward_expand):
+ggml traces dependencies backward from output nodes. If Q, K, V are not
+explicitly registered before cpy_k/cpy_v, and the attention output is the
+only thing traced, the cache scatter might not appear in the final graph.
+Calling ggml_build_forward_expand(gf, Q/K/V) before cpy_k/cpy_v ensures
+they appear and execute in the correct order.
+
+REMOVED FROM UPSTREAM:
+  - RoPE positional encoding (no ggml_rope calls)
+  - GQA (grouped query attention: n_head_kv < n_head)
+  - Multi-head latent attention
+  - Out-of-place logit filtering (ggml_get_rows on t_logits)
+  - Output tensor naming callback (cb function pointer)
+  - Flash attention V-transposed cache path
+  - Encoder/cross-attention paths
+
+
+================================================================================
+# END-OF-FILE SUMMARY
+
+## Core Concepts Taught
+1. ggml compute graph: DAG of op descriptors, built before execution.
+2. Flash vs. scalar attention: memory vs. compatibility tradeoff.
+3. Permute pattern: why dimensions are reordered for batch matmul.
+4. RMSNorm: normalize then scale (two ops: rms_norm + mul).
+5. SwiGLU: gate = silu(Wgate·x); output = (gate ⊙ Wup·x) · Wdown.
+6. Residual connections: add before-norm hidden state to sub-layer output.
+7. KV scatter: K/V written into cache slots via ggml_set_rows graph nodes.
+8. graph builds are stateless: result lives in llm_graph_result, not in the context object.
+
+## Critical Functions
+    build_transformer()  — the complete forward pass (embedding → logits)
+    build_attn_mha()     — attention (flash or scalar, two independent paths)
+    llm_graph_result::reset()      — fresh ggml context for each decode step
+    llm_graph_result::set_inputs() — writes runtime values into input nodes
+
+## Suggested Next File
+    docs/08_context.txt — the execution controller: backends, scheduler, and the decode loop

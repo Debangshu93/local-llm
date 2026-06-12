@@ -1,0 +1,367 @@
+================================================================================
+FILE: src/llama-model-loader.h   ( 76 lines)
+FILE: src/llama-model-loader.cpp (219 lines)
+================================================================================
+
+PURPOSE
+-------
+Loads a GGUF model file in four sequential phases: parse header, access
+metadata, register tensors, and allocate + read weights. Separates the
+declaration of which tensors to load (phase 3) from the actual memory
+allocation and I/O (phase 4), keeping shape validation close to the code that
+uses the tensors.
+
+ARCHITECTURAL CONTEXT
+---------------------
+    llama_model_load_from_file()
+        ↓ creates
+    llama_model_loader ml(path)        ← phases 1–2 happen in constructor
+        ↓ passed to
+    llama_model_create(ml, params)     → new llama_model_tiny(params)
+        ↓ then model->load(ml) calls:
+    ml.load_hparams(ml)                → model->load_hparams(ml)
+    ml.load_vocab(ml)                  → vocab.load(ml)  [uses metadata field]
+    ml.load_tensors(ml)                → load_arch_tensors(ml)  ← phase 3
+                                        ml.load(weight_buft)    ← phase 4
+
+DEPENDENCIES
+------------
+    llama.h        — type definitions
+    llama-impl.h   — LLAMA_LOG_INFO, llama_format_tensor_shape
+    ggml-cpp.h     — ggml_context_ptr, ggml_backend_buffer_ptr (RAII wrappers)
+    ggml.h         — ggml_tensor, ggml_init, ggml_get_tensor, etc.
+    gguf.h         — gguf_context, gguf_init_from_file, gguf_find_key, etc.
+
+GGUF FILE LAYOUT (in file order)
+---------------------------------
+    [header]          magic(4B) + version(4B) + n_tensors(8B) + n_kv(8B)
+    [key-value pairs] each: key_len + key_str + value_type + value_data
+    [tensor info]     each: name_len + name_str + n_dims + shape + dtype + offset
+    [alignment pad]   zero-fill to GGUF_DEFAULT_ALIGNMENT (32 bytes by default)
+    [tensor data]     raw bytes for each tensor (contiguous, in tensor-info order)
+
+The constructor reads everything except [tensor data].
+load() reads [tensor data].
+
+
+================================================================================
+TYPE: struct llama_model_loader
+================================================================================
+
+PUBLIC MEMBERS:
+    struct gguf_context * metadata = nullptr;
+        — Raw GGUF parsing context. Exposed directly so vocab.load() can call
+          gguf_get_val_str/arr_str on it for token strings (which don't fit
+          the typed scalar accessor model).
+
+PUBLIC METHODS:
+    llama_model_loader(const std::string & path)   — Phase 1
+    read_u32, read_f32, read_string                — Phase 2 (required keys)
+    try_read_u32, try_read_f32                     — Phase 2 (optional keys)
+    register_tensor(name, shape)                   — Phase 3
+    load(buft)                                     — Phase 4
+
+PRIVATE MEMBERS:
+    gguf_context_ptr meta_ptr;   — RAII owner of the gguf_context
+    ggml_context    *meta_ctx;   — ggml_context from gguf_init (ALL file tensors)
+    ggml_context_ptr work_ctx;   — ggml_context for registered tensors only
+    std::ifstream    file;       — open file handle for data reads in load()
+
+TWO-CONTEXT DESIGN:
+    meta_ctx  — created by gguf_init_from_file; contains one ggml_tensor per
+                tensor in the file with shape/dtype set but data = null.
+                Never modified after construction.
+    work_ctx  — only tensors that were explicitly register_tensor()'d.
+                load() iterates this context to read weight bytes.
+
+RAII WRAPPERS (from ggml-cpp.h):
+    gguf_context_ptr   — std::unique_ptr<gguf_context, gguf_free_deleter>
+    ggml_context_ptr   — std::unique_ptr<ggml_context, ggml_free_deleter>
+These ensure cleanup even on exception paths.
+
+
+================================================================================
+FUNCTION: Constructor  (llama-model-loader.cpp lines 40–78)
+================================================================================
+
+PURPOSE: Phase 1 — open the GGUF file, parse header + key-value pairs +
+tensor info, create two ggml_contexts (one from gguf_init, one for work).
+
+SIGNATURE:
+    llama_model_loader::llama_model_loader(const std::string & path)
+
+LINE-BY-LINE WALKTHROUGH:
+
+Line 41: struct ggml_context * raw_ctx = nullptr;
+    Output parameter for gguf_init_from_file. The function populates it with
+    a ggml_context containing one tensor descriptor per file tensor.
+
+Lines 43–46: struct gguf_init_params params = { .no_alloc = true, .ctx = &raw_ctx };
+    no_alloc = true: parse only, do not allocate or read tensor data.
+    This means construction is fast and O(n_tensors) in memory.
+
+Line 48: meta_ptr.reset(gguf_init_from_file(path.c_str(), params));
+    Parses the GGUF header, key-value section, and tensor info section.
+    Stores in meta_ptr for RAII cleanup. Also populates raw_ctx.
+
+Line 49: metadata = meta_ptr.get();
+    Expose the gguf_context publicly so vocab.load() can call gguf API directly.
+
+Lines 51–53: if (!metadata || !raw_ctx)
+    Both must succeed. If the file is not GGUF format, gguf_init_from_file
+    returns null and raw_ctx stays null.
+
+Line 55: meta_ctx = raw_ctx;
+    Store the tensor-descriptor context (not RAII-owned — gguf_init created it
+    and gguf_free will destroy it via meta_ptr).
+
+Lines 58–61: file.open(path, std::ios::binary)
+    Open for raw I/O. We seek to individual tensor offsets during load().
+
+Lines 65–71: Work context allocation.
+    n_file_tensors = gguf_get_n_tensors(metadata) — upper bound on registered count.
+    ggml_tensor_overhead() gives bytes per tensor descriptor in the context pool.
+    Multiplied by n_file_tensors gives worst-case pool size.
+    no_alloc = true: the context holds only tensor metadata, not weight data.
+    work_ctx is an initially empty pool sized to hold all possible registrations.
+
+Line 76: LLAMA_LOG_INFO(...) — reports tensor count and metadata key count.
+
+
+================================================================================
+FUNCTION: Phase 2 — metadata accessors  (lines 87–119)
+================================================================================
+
+HELPER: require_key (lines 87–93)
+    static int require_key(const struct gguf_context * meta, const char * key)
+    Calls gguf_find_key() which returns -1 if not found.
+    Throws std::runtime_error on missing key. This fail-fast ensures the model
+    file is validated before any allocation happens.
+
+read_u32 (line 95–97):
+    return gguf_get_val_u32(metadata, require_key(metadata, key));
+    require_key throws if absent. gguf_get_val_u32 reads the typed value.
+
+read_f32 (lines 99–101): identical pattern for float32.
+
+read_string (lines 103–105): identical pattern for string values.
+
+try_read_u32 (lines 107–112):
+    Calls gguf_find_key directly. Returns false (no throw) on missing key.
+    Used for optional hyperparameters that have fallback defaults.
+
+try_read_f32 (lines 114–119): identical pattern for float32.
+
+USAGE IN load_hparams (llama-model.cpp lines 44–53):
+    ml.read_u32("llm.context_length")       ← required: throws if absent
+    ml.try_read_u32("llm.attention.head_count", hparams.n_attn_heads)  ← optional
+
+
+================================================================================
+FUNCTION: register_tensor  (llama-model-loader.cpp lines 133–158)
+================================================================================
+
+PURPOSE: Phase 3 — declare a named weight tensor, verify its shape matches the
+code's declaration, and return a ggml_tensor* descriptor that will be filled
+with data during load().
+
+SIGNATURE:
+    struct ggml_tensor * llama_model_loader::register_tensor(
+        const std::string & name,
+        std::initializer_list<int64_t> shape)
+
+LINE-BY-LINE:
+
+Line 138: struct ggml_tensor * src = ggml_get_tensor(meta_ctx, name.c_str());
+    Looks up the tensor by name in meta_ctx (which has ALL file tensors).
+    Returns null if the name is not in the file.
+
+Line 139–141: if (!src) throw std::runtime_error(...)
+    Early error with the tensor name embedded, before any allocation.
+    This catches typos in the string literals in load_arch_tensors().
+
+Lines 144–151: Shape verification loop.
+    Iterates declared shape dimensions and compares against src->ne[i].
+    ggml tensor shapes are stored as ne[0], ne[1], ne[2], ne[3].
+    llama_format_tensor_shape() formats both shapes for the error message.
+
+Line 155: struct ggml_tensor * dst = ggml_dup_tensor(work_ctx.get(), src);
+    Copies the tensor descriptor (shape, dtype, name) from meta_ctx into
+    work_ctx. Data pointer stays null. work_ctx only contains registered
+    tensors, which is the set load() will iterate.
+
+Line 156: ggml_set_name(dst, name.c_str());
+    Sets the tensor name so load() can gguf_find_tensor() it by name.
+
+Line 157: return dst;
+    Caller (load_arch_tensors) stores this in model.tok_embd, layers[il].wq, etc.
+
+
+================================================================================
+FUNCTION: load  (llama-model-loader.cpp lines 172–218)
+================================================================================
+
+PURPOSE: Phase 4 — allocate one contiguous backend buffer for all registered
+tensors and read their bytes from the GGUF file.
+
+SIGNATURE:
+    llama_model_loader::loaded_weights llama_model_loader::load(
+        ggml_backend_buffer_type_t buft)
+
+RETURN TYPE:
+    struct loaded_weights {
+        ggml_context_ptr        ctx;  // tensor metadata
+        ggml_backend_buffer_ptr buf;  // weight data (CPU RAM or GPU VRAM)
+    };
+    Caller (load_tensors) stores both in model.ctxs_bufs for lifetime management.
+
+LINE-BY-LINE:
+
+Line 173: ggml_context * ctx = work_ctx.get();
+    work_ctx holds all registered tensor descriptors. This is what we allocate.
+
+Lines 176–178: ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft)
+    Iterates all tensors in ctx, measures total byte size, allocates one
+    contiguous backend buffer of that size, then sets each tensor's data
+    pointer to its slice within the buffer.
+    For CPU buft: buffer is in RAM.
+    For GPU buft: buffer is in VRAM; subsequent tensor_set calls do DMA.
+
+Lines 180–181: ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS)
+    Marks the buffer as containing model weights (not activations).
+    The scheduler uses this hint to prefer running ops on the same device
+    as the weights, avoiding unnecessary copies.
+
+Line 186: const size_t data_start = gguf_get_data_offset(metadata);
+    Returns the byte offset in the file where tensor data begins (after the
+    header, kv pairs, tensor info, and alignment padding).
+
+Lines 190–207: Per-tensor read loop.
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); ...)
+        Iterates all tensors in work_ctx (the registered set only).
+
+    Line 191: const int tidx = gguf_find_tensor(metadata, ggml_get_name(t));
+        Looks up the tensor by name in the GGUF index to get its data offset.
+        Should never fail (we verified existence in register_tensor).
+
+    Line 198: const size_t offset = data_start + gguf_get_tensor_offset(metadata, tidx);
+        Absolute file offset = data section start + tensor-relative offset.
+
+    Line 199: const size_t n_bytes = ggml_nbytes(t);
+        Total bytes = product of dimensions × sizeof(element type).
+
+    Lines 201–203: Read into a temporary heap buffer.
+        file.seekg(offset) — seek to the tensor's position in the file.
+        file.read(...)      — read raw bytes into read_buf.
+
+    Line 207: ggml_backend_tensor_set(t, read_buf.data(), 0, n_bytes);
+        Copy data from the read buffer to the backend buffer.
+        For CPU backends: memcpy into RAM.
+        For GPU backends: host→device DMA transfer (e.g., cudaMemcpy).
+        After this call, t->data points into the backend buffer with live data.
+
+Lines 215–216: Transfer ownership.
+    result.ctx = std::move(work_ctx): the context moves to the caller.
+    After this, work_ctx is empty and cannot be used again.
+    result.buf: wraps buf in a unique_ptr for RAII cleanup.
+
+
+================================================================================
+CALL GRAPH
+================================================================================
+
+Incoming (who creates / calls llama_model_loader):
+    llama_model_load_from_file()  [llama-model.cpp equivalent / llama.cpp]
+        → llama_model_loader ml(path)
+        → model->load_hparams(ml)       → ml.read_u32/f32/try_read_*
+        → model->load_vocab(ml)         → vocab.load(ml)  [uses ml.metadata]
+        → model->load_tensors(ml)       → ml.register_tensor(name, shape) × N
+                                         → ml.load(weight_buft)
+
+Outgoing (what llama_model_loader calls):
+    gguf_init_from_file()              — parses GGUF header + kv + tensor info
+    gguf_find_key()                    — key lookup by string
+    gguf_get_val_u32/f32/str()         — value extraction
+    gguf_find_tensor()                 — tensor name lookup
+    gguf_get_tensor_offset()           — file byte offset for tensor data
+    gguf_get_data_offset()             — data section start
+    ggml_get_tensor()                  — tensor lookup by name in ggml_context
+    ggml_dup_tensor()                  — copy descriptor to work_ctx
+    ggml_backend_alloc_ctx_tensors_from_buft() — allocate one buffer for all
+    ggml_backend_tensor_set()          — host→backend data copy
+
+
+================================================================================
+DATA FLOW
+================================================================================
+
+Constructor:
+    File path
+        → gguf_init_from_file()
+            → meta_ptr (gguf_context: kv pairs + tensor info)
+            → meta_ctx (ggml_context: tensor descriptors, data=null)
+        → file handle (for later data reads)
+        → work_ctx (empty ggml_context, pre-sized)
+
+register_tensor(name, shape):
+    name, shape
+        → lookup in meta_ctx (verify exists + shape matches)
+        → ggml_dup_tensor into work_ctx
+        → return ggml_tensor* (stored in model struct)
+
+load(buft):
+    work_ctx (tensor descriptors)
+        → allocate backend buffer: tensor.data pointers set
+    For each tensor:
+        → file.seekg(data_start + offset)
+        → file.read(n_bytes) into read_buf
+        → ggml_backend_tensor_set (CPU memcpy or GPU DMA)
+    → return { work_ctx (moved), buffer }
+
+
+================================================================================
+SYSTEMS ANALYSIS
+================================================================================
+
+SHAPE VALIDATION PLACEMENT:
+Shape errors are caught in register_tensor() before any memory is allocated.
+This is the right tradeoff: validation at the boundary where the code contract
+(what the graph expects) meets the external data (what the file contains).
+
+ONE-BUFFER-PER-BUFT DESIGN:
+All registered tensors land in a single contiguous allocation. Advantages:
+  - One backend allocation call (no per-tensor fragmentation).
+  - The backend scheduler sees all weights as one buffer, simplifying
+    device affinity assignment for ops that read them.
+  - The buffer is flagged GGML_BACKEND_BUFFER_USAGE_WEIGHTS, enabling
+    per-backend optimizations (e.g., pinned memory for faster GPU DMA).
+
+TWO-CONTEXT DESIGN (meta_ctx vs work_ctx):
+meta_ctx has ALL file tensors. work_ctx has only registered ones.
+The separation means: if the GGUF file has extra tensors we don't use,
+they take no memory. load() only touches work_ctx.
+
+NO MMAP:
+This implementation uses fseek + fread rather than mmap. Simpler portability
+(mmap semantics differ between Windows and Linux), and weight data is loaded
+once at startup (not accessed again at inference time).
+
+
+================================================================================
+END-OF-FILE SUMMARY
+================================================================================
+
+CORE CONCEPTS TAUGHT:
+1. GGUF file layout: header → kv pairs → tensor info → padding → tensor data.
+2. Two-phase tensor loading: register (describe + validate) then load (I/O).
+3. One backend buffer for all tensors = no fragmentation.
+4. Shape validation at the code↔data boundary (register_tensor), not during I/O.
+5. GPU weight loading = host→device copy inside ggml_backend_tensor_set.
+
+CRITICAL FUNCTIONS:
+    constructor        — parses GGUF, creates two ggml_contexts
+    register_tensor    — verifies shape, adds to work_ctx
+    load               — one alloc + reads all registered tensors from file
+
+SUGGESTED NEXT FILE:
+    docs/03_model.txt — how load_hparams/load_vocab/load_tensors use the loader

@@ -1,0 +1,580 @@
+================================================================================
+FILE: src/llama-batch.h   (147 lines)
+FILE: src/llama-batch.cpp (417 lines)
+================================================================================
+
+# FILE OVERVIEW
+
+## Purpose
+
+The batch layer converts a user-facing llama_batch (where most fields may be
+null) into a series of fully-populated llama_ubatch objects ready for KV cache
+slot allocation and compute graph construction.
+
+Three specific problems are solved here:
+  1. Null-field expansion — pos, seq_id, n_seq_id, logits may all be null in
+     the public API; init() auto-generates them from context.
+  2. Validation — token IDs, sequence IDs, and position ordering are checked
+     before any memory is allocated for inference.
+  3. Microbatching — the batch is partitioned into chunks of at most n_ubatch
+     tokens so the QK^T attention intermediate stays within GPU memory bounds.
+
+## Architectural Context
+
+    User code
+    → llama_batch { n_tokens, token[], pos=null, seq_id=null, logits=null }
+        ↓ llama_batch_allocr::init()
+    Internal representation with all fields filled
+        ↓ llama_batch_allocr::split_simple(n_ubatch)  [loop]
+    llama_ubatch { n_tokens, token[], pos[], n_seq_id[], seq_id[][], output[] }
+        ↓ llama_kv_cache::init_batch(balloc, n_ubatch)
+    Slot assignments for each microbatch
+        ↓ llm_graph_context::build_transformer(model)
+    Compute graph nodes reading token[], pos[], kv_idxs[]
+        ↓ ggml execution
+    logits[n_vocab, n_tokens]
+
+## Dependencies
+
+### Included By
+    llama-kv-cache.h   — init_batch takes llama_batch_allocr &
+    llama-context.h    — holds std::unique_ptr<llama_batch_allocr> balloc
+    llama-context.cpp  — calls balloc->init(), memory->init_batch(*balloc, n)
+
+### Depends On
+    llama.h            — llama_batch, llama_token, llama_pos, llama_seq_id
+    llama-cparams.h    — LLAMA_MAX_SEQ constant
+    llama-kv-cache.h   — memory->seq_pos_max(s) for position auto-generation
+    llama-vocab.h      — vocab.n_tokens() for token ID validation
+    llama-impl.h       — LLAMA_LOG_ERROR/WARN
+
+### Runtime Relationships
+    llama_batch_allocr is created once per llama_context and reused across
+    all decode calls. init() re-initializes its internal state on each call.
+    The microbatch loop in llama_kv_cache::init_batch() drives split_simple().
+
+
+================================================================================
+# TYPES
+
+## struct llama_ubatch  (llama-batch.h lines 48–72)
+
+### Purpose
+Internal per-microbatch descriptor: all fields are non-null and fully
+populated. Consumed by the KV cache slot allocator and the compute graph
+builder. Never exposed to user code.
+
+### Ownership
+Data is owned by the shared_ptr<data_t> member. The public pointer fields
+(token, pos, etc.) point into the data_t vectors. Multiple callers can
+safely hold a ubatch copy because ownership is reference-counted.
+
+### Lifetime
+Created by ubatch_add() or ubatch_reserve(). Destroyed when the last
+shared_ptr<data_t> is released — typically after the microbatch finishes
+executing.
+
+### Relationships
+Passed by value to llama_kv_cache::init_batch (stored in ubatches vector),
+llm_graph_result::set_inputs(), llm_graph_context::build_transformer().
+
+### Member-by-member
+
+uint32_t n_tokens;
+    Total tokens in this microbatch. Equal to n_seq_tokens * n_seqs.
+    Always <= n_ubatch (the caller's cap from split_simple).
+
+uint32_t n_seq_tokens;
+    Tokens per sequence group. From split_simple: always 1 (each token
+    is its own sequence group — n_seqs == n_tokens).
+
+uint32_t n_seqs;
+    Number of sequence groups. From split_simple: always n_tokens.
+    These two fields exist for the batched-decode path (e.g., n seqs
+    each contributing one token, so n_seq_tokens=1, n_seqs=n).
+
+llama_token * token;        [n_tokens]
+    Vocabulary indices. graph reads via ggml_get_rows(tok_embd, tokens).
+
+llama_pos * pos;            [n_tokens]
+    Sequence positions. Used for RoPE encoding and causal mask comparison.
+
+int32_t * n_seq_id;         [n_tokens]
+    How many sequences own this token. Usually 1. > 1 for prefix-shared tokens.
+
+llama_seq_id ** seq_id;     [n_tokens][s]
+    Sequence IDs owning each token. Used by kq_mask to check membership.
+
+int8_t * output;            [n_tokens]
+    1 = produce logits for this position. 0 = skip. Used to copy only
+    needed logit rows after execution.
+
+struct data_t {
+    Backing store for the pointer fields above. Allocated once per ubatch.
+    Prevents dangling pointers when the ubatch is copied (shared ownership).
+
+    std::vector<llama_seq_id> seq_id_data;
+        Flat array of all sequence IDs. seq_id[i] points into this array.
+        Needed because seq_id is a pointer-to-pointer: each token needs a
+        contiguous span of seq_id values. The flat array + pointer assignment
+        avoids n_tokens separate small allocations.
+}
+
+std::shared_ptr<data_t> data;
+    Owns the vectors. Non-null for all ubatches from ubatch_add/ubatch_reserve.
+
+
+## class llama_batch_allocr  (llama-batch.h lines 77–146)
+
+### Purpose
+Stateful converter: takes one llama_batch, validates and expands it, then
+vends microbatches via split_simple().
+
+### Ownership
+Owned by llama_context (unique_ptr<llama_batch_allocr> balloc). One instance
+per context; reused across all decode calls.
+
+### Lifetime
+Created in llama_context constructor. Destroyed with the context.
+
+### Relationships
+init() takes llama_kv_cache* to read sequence positions for auto-generated pos.
+split_simple() is called in a loop by llama_kv_cache::init_batch().
+ubatch_reserve() is called by reserve_scheduler() for scheduler priming.
+
+### Member-by-member
+
+llama_batch batch;
+    A copy of the user's llama_batch with null pointers replaced by pointers
+    into our own storage vectors (pos, n_seq_id, seq_id, output).
+
+uint32_t n_seq_max = 0;
+    Validated upper bound on sequence IDs from init() parameter.
+
+uint32_t n_outputs = 0;
+    Count of tokens with logits[i] != 0. Computed during init().
+
+std::array<llama_seq_id, 1> seq_id_0 = {{ 0 }};
+    Default: when batch.seq_id is null, every token belongs to sequence 0.
+    Stored as array so seq_id[] can point to seq_id_0.data() (stable address).
+
+std::vector<llama_pos> pos;
+std::vector<int32_t> n_seq_id;
+std::vector<llama_seq_id *> seq_id;
+std::vector<int8_t> output;
+    Auto-generated field storage. Allocated only when the corresponding batch
+    field is null. batch.pos (etc.) is redirected to point here.
+
+std::vector<pos_set_t> seq_pos;   (LLAMA_MAX_SEQ entries)
+    Per-sequence sorted set of all positions in the batch.
+    seq_pos[s] = {p0, p1, p2, …} for sequence s.
+    Enables O(log n) seq_pos_min/max and the continuity check.
+    Resized to LLAMA_MAX_SEQ in the constructor (not in init).
+
+std::vector<seq_set_t> seq_set;   (n_tokens entries)
+    seq_set[i] = bitmask of sequence IDs that own token i.
+    Used in the non-decreasing-position check to detect incompatible sets.
+
+std::vector<int32_t> out_ids;
+    List of batch positions that produce output, in processing order.
+    Filled by ubatch_add during splits. Used externally by callers that
+    need to know which positions have logit rows available.
+
+uint32_t n_used = 0;
+std::vector<bool> used;
+    Split cursor state: used[i]=true once token i has been assigned to a
+    microbatch. n_used is the total count of assigned tokens.
+
+
+================================================================================
+# FUNCTIONS
+
+## Constructor  (llama-batch.cpp lines 13–15)
+
+### Signature
+    llama_batch_allocr::llama_batch_allocr()
+
+### Called By
+    llama_context constructor (llama-context.cpp line 65):
+        balloc(std::make_unique<llama_batch_allocr>())
+
+### Purpose
+Minimal initialization. Only seq_pos needs up-front sizing because it is
+indexed by sequence ID (not by token count, which is unknown until init).
+
+### Line-by-line:
+Line 14: seq_pos.resize(LLAMA_MAX_SEQ);
+    Allocates LLAMA_MAX_SEQ empty std::set<llama_pos> objects.
+    Indexed as seq_pos[seq_id]. LLAMA_MAX_SEQ is a compile-time constant.
+    All other vectors are left empty — they are sized in init() or clear().
+
+
+## init()  (llama-batch.cpp lines 17–202)
+
+### Signature
+    bool llama_batch_allocr::init(
+        const llama_batch    & batch_inp,
+        const llama_vocab    & vocab,
+        const llama_kv_cache * memory,
+        uint32_t               n_seq_max,
+        bool                   output_all)
+
+### Called By
+    llama_context::run_batch() (llama-context.cpp line 382):
+        balloc->init(batch_inp, vocab, memory.get(), cparams.n_seq_max, false)
+
+### Returns
+    true on success; false if any validation fails.
+
+### Purpose
+Full reset + re-initialization for a new batch. Five sequential phases:
+  A. Validate the user's input.
+  B. Auto-generate null fields.
+  C. Compute statistics (n_outputs, seq_pos, seq_set).
+  D. Enforce KV cache continuity.
+  E. Reset split cursor.
+
+### Line-by-line walkthrough:
+
+Line 23: clear();
+    Resets all internal state from any previous call. Critical: without this,
+    seq_pos from the previous batch would contaminate the new one.
+
+Line 25: batch = batch_inp;
+    Copies the user's struct by value. This copy is then mutated: null pointer
+    fields are overwritten with pointers into our storage vectors.
+
+Line 27: GGML_ASSERT(batch.n_tokens > 0);
+    Zero-token batches are not a valid operation. Hard assert rather than
+    returning false: caller should never do this.
+
+Lines 31–34: n_seq_max bound check.
+    Sequence IDs are used as array indices (seq_pos[sid], bitset bit).
+    Must be within [0, LLAMA_MAX_SEQ). Returns false (logged error) if violated.
+
+Lines 36–43: Token ID validation.
+    Each batch.token[i] must be in [0, vocab.n_tokens()).
+    Out-of-range IDs would cause ggml_get_rows to read outside the embedding
+    table, producing garbage or a segfault.
+
+Lines 45–55: Sequence ID validation.
+    Each seq_id[i][s] must be in [0, n_seq_max).
+    Returns false with a detailed error message including which token + slot.
+
+Lines 59–65: Auto-generate n_seq_id (if batch.n_seq_id == null).
+    Fills n_seq_id[i] = 1 for all i (each token owned by one sequence).
+    Sets batch.n_seq_id = n_seq_id.data().
+    seq_id_0.size() == 1 — this is the "one sequence per token" default.
+
+Lines 67–74: Auto-generate seq_id (if batch.seq_id == null).
+    seq_id[batch.n_tokens] = nullptr (sentinel for loops that scan until null).
+    seq_id[i] = seq_id_0.data() — all tokens default to sequence 0.
+    batch.seq_id = seq_id.data().
+
+Lines 76–94: Auto-generate pos (if batch.pos == null).
+    This is the most complex auto-generation.
+
+    Line 80–83: p0[s] = memory->seq_pos_max(s) + 1 if cache is non-empty,
+        else 0. This is "where the next token for sequence s goes."
+        p0 is a local array on the stack (LLAMA_MAX_SEQ ints).
+
+    Lines 85–93: For each token:
+        sid = first sequence ID (primary owner)
+        pos[i] = p0[sid]                    ← current position for that sequence
+        for each sequence owning token i:   ← advance all owner sequences
+            p0[seq_id[i][s]] = pos[i] + 1
+        This correctly handles multi-sequence tokens (prefix sharing):
+        all sequences advance by 1 after this token.
+
+Lines 96–114: Auto-generate output / handle output_all.
+    If batch.logits == null:
+        output_all=false → output[n_tokens-1] = 1, rest 0 (last token only).
+        output_all=true  → all output[i] = 1.
+    If batch.logits provided AND output_all=true:
+        Check that all tokens are marked. Warn and override if not.
+    batch.logits = output.data().
+
+Line 118: this->n_seq_max = n_seq_max;
+    Store for later validation (seq_id bounds).
+
+Lines 120–122: Count n_outputs.
+    n_outputs += batch.logits[i] != 0.
+    Used for output buffer sizing.
+
+Lines 125–133: Build seq_pos and seq_set.
+    For each token i:
+        For each sequence sid owning token i:
+            seq_pos[sid].insert(batch.pos[i])   ← O(log n) std::set insert
+        seq_set[i] = bitset of all sequences owning token i.
+
+Lines 141–160: KV cache continuity check.
+    For each sequence s with tokens in this batch:
+        p0 = memory->seq_pos_max(s)   — last cached position (-1 if empty)
+        Require: seq_pos_min(s) == p0 + 1
+
+    WHY: The KV cache stores past K/V at positions p0, p0-1, p0-2 ...
+    A new batch starting at p0+1 is contiguous — attention mask picks it up.
+    If the batch starts at p0+2, slot p0+1 is empty but the mask would
+    set it to 0 (visible), exposing garbage K/V to attention.
+    If the batch starts at p0, position p0 is written twice — the cached K/V
+    is silently corrupted.
+
+    Line 156: also check internal continuity:
+        max_pos - min_pos + 1 == num_unique_positions
+        Detects gaps within the batch itself (e.g. positions 0, 1, 5 — gap at 2-4).
+
+Lines 164–197: Non-decreasing position and consistent sequence-set check.
+    For each sequence sid, tokens must appear in non-decreasing position order.
+    cur_seq_pos[sid] tracks the last seen position; error if a new token is lower.
+    cur_seq_set[sid] = intersection of seq_set[i] for all i seen so far.
+    If the intersection becomes empty, a token belongs to incompatible sets.
+    (This prevents ambiguous multi-sequence token ownership.)
+
+Line 199: split_reset();
+    Prime the split cursor: used[] = all false, n_used = 0.
+
+Line 201: return true; — success.
+
+
+## split_simple()  (llama-batch.cpp lines 269–292)
+
+### Signature
+    llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch)
+
+### Called By
+    llama_kv_cache::init_batch() (llama-kv-cache.cpp line 204):
+        while (true) { auto ubatch = balloc.split_simple(n_ubatch); ... }
+
+### Returns
+    A fully-owned llama_ubatch with up to n_ubatch tokens.
+    Returns n_tokens == 0 when all tokens have been consumed.
+
+### Algorithm:
+
+Line 270–273: Skip already-consumed tokens.
+    Advances cur_idx past all used[] == true entries.
+
+Line 275–277: If cur_idx >= used.size() → return empty ubatch (all done).
+
+Lines 279–291: Collect next n_ubatch consecutive unused tokens.
+    Pushes cur_idx onto idxs[], marks used[cur_idx] = true, increments n_used.
+    Stops when n_ubatch tokens collected or end of batch reached.
+
+Line 291: return ubatch_add(idxs, idxs.size());
+    n_seqs = idxs.size() because split_simple treats every token as its own
+    sequence group (n_seq_tokens = 1, n_seqs = n_tokens).
+
+### Systems note:
+The n_ubatch cap is the primary GPU memory budget knob. For a 4096-context
+prefill with n_ubatch=512, this produces 8 microbatches. The QK^T tensor for
+each is [512 * n_kv * n_head * 4 bytes]. Capping at 512 keeps it tractable.
+
+
+## ubatch_add()  (llama-batch.cpp lines 314–365)
+
+### Signature
+    llama_ubatch llama_batch_allocr::ubatch_add(
+        const std::vector<int32_t> & idxs, uint32_t n_seqs)
+
+### Called By
+    split_simple() (line 291)
+
+### Purpose
+Build a fully-owned llama_ubatch by copying fields from the parent batch
+at the selected indices. The ubatch owns its data through a shared_ptr.
+
+### Line-by-line:
+
+Lines 320–326: Allocate data_t vectors.
+    All resized to n_tokens = idxs.size(). The vectors will be filled
+    from the parent batch at the positions specified by idxs[].
+
+Line 328: udata->seq_id_data.reserve(n_tokens);
+    Pre-size the flat seq_id array. Each token contributes n_seq_id[i] IDs.
+    Reserve(n_tokens) is a lower bound; will grow if any token has n_seq_id > 1.
+
+Lines 330–343: Copy per-token fields.
+    udata->token[i]    = batch.token[idxs[i]]          — vocabulary ID
+    udata->pos[i]      = batch.pos[idxs[i]]            — sequence position
+    udata->n_seq_id[i] = batch.n_seq_id[idxs[i]]      — sequence count
+    udata->output[i]   = batch.logits[idxs[i]]        — output flag
+
+    For each sequence owning this token:
+        udata->seq_id_data.push_back(batch.seq_id[idxs[i]][s])
+        ← appends to the flat backing array
+
+    If output[i] != 0: out_ids.push_back(idxs[i])
+        ← record this original batch position for logit extraction
+
+Lines 345–350: Set up seq_id pointer array.
+    ptr = udata->seq_id_data.data()
+    For each i: udata->seq_id[i] = ptr; ptr += n_seq_id[i]
+    This partitions the flat seq_id_data array into per-token spans.
+    seq_id[i] points to exactly n_seq_id[i] values.
+
+Lines 352–362: Construct and return ubatch struct.
+    n_seq_tokens = n_tokens / n_seqs (= 1 from split_simple).
+    All pointer fields point into udata->vectors.
+    data = std::move(udata) — ubatch owns the storage.
+
+
+## ubatch_reserve()  (llama-batch.cpp lines 204–231)
+
+### Signature
+    llama_ubatch llama_batch_allocr::ubatch_reserve(
+        uint32_t n_seq_tokens, uint32_t n_seqs)
+
+### Called By
+    llama_context::reserve_scheduler() (llama-context.cpp line 202):
+        llama_ubatch ubatch = dummy.ubatch_reserve(tps, n_seqs);
+
+### Purpose
+Create a dummy ubatch of maximum size for scheduler priming. The content
+(zeros) is irrelevant; only the shape matters (n_tokens, n_seq_tokens, n_seqs).
+This lets ggml_backend_sched_reserve() measure worst-case tensor sizes.
+
+### Line-by-line:
+Line 205: n_tokens = n_seq_tokens * n_seqs
+Line 210–216: Allocate all vectors, resize to n_tokens (initialized to 0).
+Lines 218–229: Build ubatch struct with all pointers into the allocated vectors.
+    All values are zero — the scheduler only inspects tensor shapes, not content.
+
+
+## llama_batch_get_one()  (llama-batch.cpp lines 371–380)
+
+### Signature
+    struct llama_batch llama_batch_get_one(llama_token * tokens, int32_t n_tokens)
+
+### Purpose
+Convenience factory: wrap an array of tokens as a batch with all optional
+fields null (to be auto-generated by init()).
+
+### Line-by-line:
+Returns the struct literal:
+    { n_tokens, tokens, nullptr, nullptr, nullptr, nullptr }
+init() will auto-fill pos, seq_id, n_seq_id, logits.
+Note: declared but not in llama.h (no public API). Used internally.
+
+
+## llama_batch_init() / llama_batch_free()  (lines 382–416)
+
+### Signatures
+    struct llama_batch llama_batch_init(int32_t n_tokens_alloc, int32_t n_seq_max)
+    void llama_batch_free(struct llama_batch batch)
+
+### Purpose
+C-API for users who want to pre-allocate a batch and fill it themselves
+(rather than using llama_batch_get_one's stack/caller-managed array).
+malloc/free based for C compatibility (no C++ RAII).
+
+llama_batch_init allocates:
+    token   : [n_tokens_alloc] llama_token
+    pos     : [n_tokens_alloc] llama_pos
+    n_seq_id: [n_tokens_alloc] int32_t
+    seq_id  : [n_tokens_alloc + 1] pointers (null-terminated)
+    seq_id[i]: [n_seq_max] llama_seq_id  (per-token)
+    logits  : [n_tokens_alloc] int8_t
+
+llama_batch_free walks seq_id until null sentinel, freeing inner arrays first,
+then the outer array.
+
+
+================================================================================
+# CALL GRAPH
+
+## Incoming
+    llama_context::run_batch()
+        → balloc->init(batch, vocab, memory, n_seq_max, output_all)
+    llama_kv_cache::init_batch()
+        → balloc.split_reset()
+        → balloc.split_simple(n_ubatch)  [loop]
+        → balloc.get_n_used(), balloc.get_n_tokens()
+    llama_context::reserve_scheduler()
+        → dummy.ubatch_reserve(tps, n_seqs)
+
+## Outgoing
+    clear()                           ← internal reset
+    ubatch_add(idxs, n_seqs)         ← build owned ubatch from indices
+    memory->seq_pos_max(s)           ← auto-generate positions
+    vocab.n_tokens()                 ← token ID validation
+
+
+================================================================================
+# DATA FLOW
+
+User batch (sparse, may have nulls):
+    { n_tokens=5, token=[1,2,3,4,5], pos=null, seq_id=null, logits=null }
+        ↓ init()
+Internal batch (all fields filled):
+    batch.pos     → [0, 1, 2, 3, 4]     (auto-generated from KV cache state)
+    batch.n_seq_id→ [1, 1, 1, 1, 1]     (all single-sequence)
+    batch.seq_id  → [[0],[0],[0],[0],[0]] (all sequence 0)
+    batch.logits  → [0, 0, 0, 0, 1]     (output_all=false → last token only)
+        ↓ split_simple(n_ubatch=3)  [first call]
+Microbatch 0:
+    llama_ubatch { n_tokens=3, token=[1,2,3], pos=[0,1,2], seq_id=[[0],[0],[0]] }
+        ↓ split_simple(3)  [second call]
+Microbatch 1:
+    llama_ubatch { n_tokens=2, token=[4,5], pos=[3,4], seq_id=[[0],[0]] }
+        ↓ split_simple(3)  [third call]
+Empty ubatch (n_tokens=0) → loop ends
+
+
+================================================================================
+# SYSTEMS ANALYSIS
+
+WHY MICROBATCHING:
+The QK^T attention intermediate has shape [n_kv, n_tokens, n_head] (or
+transposed equivalent). For n_kv=4096, n_tokens=4096, n_head=32, F32:
+    4096 × 4096 × 32 × 4 bytes = 2 GiB
+This doesn't fit on most GPUs alongside model weights. With n_ubatch=512:
+    512 × 4096 × 32 × 4 bytes = 256 MiB  ← manageable
+The key insight: microbatch size only limits Q, not K or V. Each microbatch
+still attends over the full KV cache — the intermediate tensor shrinks but
+the output is identical.
+
+WHY SHARED_PTR FOR UBATCH DATA:
+llama_ubatch is passed by value (copied) into multiple containers
+(ubatches[] in llama_kv_cache_context). Reference counting avoids copying
+the backing arrays. All copies share one data_t allocation.
+
+WHY SEPARATE SEQ_ID_DATA:
+seq_id is a pointer-to-pointer: seq_id[i] points to n_seq_id[i] values.
+Using a flat vector + pointer arithmetic (one allocation, sequential layout)
+is cache-friendly and avoids LLAMA_MAX_SEQ * n_tokens small malloc calls.
+The data never moves (vectors aren't resized after reserve()) so pointers
+remain valid for the ubatch's lifetime.
+
+WHY CONTINUITY ENFORCEMENT:
+The KV cache is a flat array: cache[slot] = K/V at position P.
+The kq_mask sets mask[j,i] based on cells.pos_get(j) <= pos[i].
+If position P was skipped, slot P might be empty (mask blocks it — OK),
+but all subsequent slots have positions P+1, P+2... The model sees a gap
+in its context window which produces coherent but incorrect text.
+Enforcing continuity at the batch layer prevents silent quality degradation.
+
+REMOVED ABSTRACTIONS:
+  - split_equal() / split_seq(): former multi-sequence splitting variants.
+  - seq_cpl / has_cpl: coupled-sequence infrastructure for speculative decode.
+  - seq_set_map: explicit sequence-set management.
+  - LLAMA_BATCH_DEBUG / ubatch_print() / vocab pointer: debug printing.
+  - n_embd / embd fields: embedding input path (this runtime is token-only).
+
+
+================================================================================
+# END-OF-FILE SUMMARY
+
+## Core Concepts Taught
+1. Public API sparsity: null fields signal "auto-generate from context."
+2. Microbatching: cap Q dimension, not K/V, for GPU memory management.
+3. KV continuity: the attention mask assumes no gaps in cached positions.
+4. shared_ptr<data_t>: safe value-semantics for pointer-heavy structs.
+5. seq_id_data flat array: pointer-to-pointer with one allocation.
+
+## Critical Functions
+    init()          — validation + null-field expansion
+    split_simple()  — the microbatch cursor
+    ubatch_add()    — the ubatch construction workhorse
+
+## Suggested Next File
+    docs/05_kv_cells.txt — per-slot metadata used in continuity checks and mask generation

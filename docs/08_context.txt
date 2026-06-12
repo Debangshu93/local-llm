@@ -1,0 +1,768 @@
+================================================================================
+FILE: src/llama-context.h   (174 lines)
+FILE: src/llama-context.cpp (586 lines)
+================================================================================
+
+# FILE OVERVIEW
+
+## Purpose
+
+llama_context is the central coordinator of all inference operations. It owns
+the backend scheduler, the KV cache, and the batch allocator, and provides the
+public API surface for running inference. Every decode call flows through this
+object.
+
+Four construction phases set up invariants that all decode steps rely on:
+  1. initialize_backends()   — discover GPU + CPU, build backend lists
+  2. initialize_scheduler()  — create the ggml scheduler
+  3. initialize_kv_cache()   — allocate K/V tensor storage
+  4. reserve_scheduler()     — prime scheduler with worst-case graph
+
+Then for each decode step, run_batch() orchestrates:
+  1. Batch validation + null-field expansion (via llama_batch_allocr)
+  2. KV slot allocation (via llama_kv_cache::init_batch)
+  3. Per-microbatch loop: build graph → execute → copy logits
+  4. Build batch-position → logit-row mapping
+
+## Architectural Context
+
+    User code
+        ↓ llama_context ctx(*model, params)
+    Constructor:
+        initialize_backends()   — registers GPU + CPU backends
+        initialize_scheduler()  — creates ggml_backend_sched
+        initialize_kv_cache()   — allocates F16 K/V tensors
+        reserve_scheduler()     — measures worst-case graph sizes
+        ↓ ctx.decode(batch)
+    run_batch(batch):
+        balloc->init(batch)                   — validate + expand
+        memory->init_batch(*balloc, n_ubatch) — allocate KV slots (mctx)
+        do {
+            mctx->apply()                     — commit slots, update n_kv
+            build_graph(ubatch, mctx)         — construct ggml DAG
+                model.build_graph(gparams)    — fill gf
+                sched_alloc_graph(sched, gf)  — assign ops to devices
+                gf_res->set_inputs(...)       — write token IDs, indices, mask
+            execute_graph(gf, batched)        — dispatch + wait
+            copy logits to host buffer
+        } while (mctx->next())
+        build output_ids mapping
+        ↓ ctx.get_logits_ith(i)
+    Returns pointer into host logits buffer
+
+## Dependencies
+
+### Included By
+    tools/cli/cli.cpp  — user entry point
+
+### Depends On
+    llama.h            — llama_batch, llama_context_params, llama_model_params
+    llama-cparams.h    — llama_cparams (internal derived parameters)
+    llama-graph.h      — llm_graph_result (gf_res), llm_graph_params
+    llama-kv-cache.h   — llama_kv_cache (memory), llama_kv_cache_context
+    llama-batch.h      — llama_batch_allocr (balloc), llama_ubatch
+    llama-model.h      — llama_model (model reference)
+    ggml-cpp.h         — ggml_backend_ptr, ggml_backend_sched_ptr (RAII)
+    ggml.h             — ggml_status, ggml_cgraph
+    ggml-backend.h     — ggml_backend_*, ggml_backend_sched_*
+
+
+================================================================================
+# TYPES
+
+## struct buffer_view<T>  (llama-context.h lines 14–17)
+
+    template<typename T>
+    struct buffer_view { T* data = nullptr; size_t size = 0; };
+
+Non-owning view into a contiguous host buffer. Used for:
+    buffer_view<float> logits — points into buf_output's host memory.
+Not a container — does not allocate or free. Avoids exposing raw pointers.
+
+
+## struct llama_context  (llama-context.h lines 48–174)
+
+### Purpose
+Central inference coordinator. All long-lived state for one inference session.
+
+### Ownership
+Stack-allocated or new'd by user code. Owns all sub-systems via RAII.
+
+### Lifetime
+Created with `llama_context ctx(*model, params)`. Model must outlive context.
+
+### Public Member Functions
+
+Construction: llama_context(const llama_model &, llama_context_params)
+
+Inference:
+    int prefill(const llama_batch &)       — process prompt
+    int decode_token(const llama_batch &)  — one autoregressive step
+    int decode(const llama_batch &)        — generic (used by cli.cpp)
+    void synchronize()                     — wait for async GPU ops
+
+Logits:
+    float * get_logits()                   — base pointer to logit buffer
+    float * get_logits_ith(int32_t i)      — logits for batch position i
+
+Control:
+    void set_causal_attn(bool)
+    void set_abort_callback(fn, data)
+    void set_n_threads(n_threads, n_threads_batch)
+    void attach_threadpool(tp, tp_batch)
+    void detach_threadpool()
+
+Accessors:
+    get_model(), get_cparams(), get_sched(), get_memory()
+    n_ctx(), n_ctx_seq(), n_batch(), n_ubatch(), n_seq_max()
+    n_threads(), n_threads_batch()
+    graph_max_nodes()
+
+### Private Members
+
+const llama_model & model;
+    Non-owning reference. Model must outlive the context.
+
+llama_cparams cparams;
+    Derived internal parameters (n_ctx_seq, padded n_ctx, etc.).
+    Differs from the public llama_context_params: context pads n_ctx to 256,
+    clamps n_batch to n_ctx, etc.
+
+std::unique_ptr<llama_kv_cache> memory;
+    The persistent KV cache. Allocated in initialize_kv_cache().
+
+std::unique_ptr<llama_batch_allocr> balloc;
+    Batch validator/splitter. Allocated in constructor, reused for all decodes.
+
+ggml_backend_t backend_cpu = nullptr;
+    The CPU backend handle. Stored separately for execute_graph to set the
+    CPU threadpool without iterating all backends.
+
+std::vector<ggml_backend_ptr> backends;
+    RAII owners of all backends (GPU first, CPU last). Destroyed at ~llama_context.
+
+std::vector<ggml_backend_t> backend_ptrs;
+    Non-owning raw pointers extracted from backends. Required by ggml_backend_sched_new.
+
+std::vector<ggml_backend_buffer_type_t> backend_buft;
+    Default buffer type for each backend. Passed to ggml_backend_sched_new.
+    The scheduler uses these to know where to allocate intermediate tensors.
+
+ggml_backend_sched_ptr sched;
+    The ggml backend scheduler. Assigns each graph op to a backend and
+    allocates scratch buffers. RAII-owned.
+
+ggml_threadpool_t threadpool = nullptr;
+ggml_threadpool_t threadpool_batch = nullptr;
+    Optional custom thread pools for decode and prefill respectively.
+    null = use ggml's default thread management.
+
+std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns;
+    Per-backend thread-count setter function pointers. Resolved once during
+    initialize_backends() to avoid repeated dynamic symbol lookup during inference.
+
+ggml_abort_callback abort_callback = nullptr;
+void * abort_callback_data = nullptr;
+    Optional early-exit hook. Called by ggml during compute; returning true
+    aborts the graph execution.
+
+buffer_view<float> logits = {nullptr, 0};
+ggml_backend_buffer_ptr buf_output;
+    Host-side logit buffer. buf_output owns the allocation; logits.data
+    points into it. alloc_output_buffer() grows it lazily.
+
+std::vector<int32_t> output_ids;
+    output_ids[batch_position] = row_index in logits buffer, or -1.
+    Built after the decode loop. Used by get_logits_ith().
+
+llm_graph_result_ptr gf_res;
+    Owns the ggml compute context and graph for the current decode step.
+    reset() on each call. Holds t_logits and input tensor handles.
+
+
+================================================================================
+# FUNCTIONS
+
+## Constructor  (llama-context.cpp lines 61–90)
+
+### Signature
+    llama_context::llama_context(
+        const llama_model & model,
+        llama_context_params params)
+
+### Called By
+    User code (cli.cpp line 86): llama_context ctx(*model, ctx_params)
+
+### Line-by-line:
+
+Lines 64–65: Member initializer list.
+    model(model): bind reference.
+    balloc(std::make_unique<llama_batch_allocr>()): construct empty allocator.
+
+Line 69: cparams.n_seq_max = std::max(1u, params.n_seq_max)
+    Clamp to at least 1. Zero sequences is nonsensical.
+
+Lines 70–71: Thread counts copied directly.
+
+Line 72: cparams.causal_attn = hparams.causal_attn
+    Inherit causal attention setting from the model's hparams.
+    (Can be overridden later via set_causal_attn.)
+
+Line 73: cparams.n_ctx = params.n_ctx
+    Initial context length.
+
+Lines 75–76: Clamp batch sizes.
+    n_batch  = min(n_ctx, params.n_batch)  — batch cannot exceed context
+    n_ubatch = min(n_batch, params.n_ubatch)  — ubatch cannot exceed batch
+
+Lines 79–80: Pad n_ctx and n_ctx_seq to 256.
+    n_ctx     = GGML_PAD(n_ctx, 256)
+    n_ctx_seq = GGML_PAD(n_ctx / n_seq_max, 256)
+    WHY PAD: The KV cache allocates kv_size = n_ctx_seq slots per sequence.
+    Padding keeps the slot count a multiple of 256, which matches get_n_kv()'s
+    padding and ensures graph shapes stay constant during decode.
+
+Lines 82–84: Store remaining cparams.
+    offload_kqv = params.offload_kqv
+    kv_unified  = true   — single unified cache (not split encoder/decoder)
+    flash_attn  = true   — use flash_attn_ext path in graph builder
+
+Lines 86–89: Four initialization steps in dependency order.
+    initialize_backends();    — must be first (scheduler needs backend_ptrs)
+    initialize_scheduler();   — needs backend_ptrs and backend_buft
+    initialize_kv_cache();    — needs nothing from scheduler
+    reserve_scheduler();      — needs both scheduler AND kv_cache
+
+
+## initialize_backends()  (llama-context.cpp lines 103–133)
+
+### Purpose
+Discover all available compute devices, initialize a backend for each,
+and build the backend list with GPU backends before CPU.
+
+### Line-by-line:
+
+Lines 104–115: GPU backends loop.
+    for i in 0..ggml_backend_dev_count():
+        dev = ggml_backend_dev_get(i)
+        Skip CPU devices (GGML_BACKEND_DEVICE_TYPE_CPU).
+        For GPU devices: ggml_backend_dev_init(dev, nullptr) → backend handle.
+        Store in backends (RAII) and log the device name.
+
+Line 117: backend_cpu = ggml_backend_init_by_type(CPU, nullptr)
+    Explicitly init the CPU backend after all GPUs. This ensures CPU is last
+    in the scheduler's preference list.
+
+Line 118: backends.emplace_back(backend_cpu)
+    CPU backend now in backends[]; backend_cpu is a non-owning alias.
+
+Lines 120–132: Per-backend setup.
+    For each backend:
+        dev = ggml_backend_get_device(b)
+        reg = ggml_backend_dev_backend_reg(dev)
+        fn = ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads")
+        If fn found: set_n_threads_fns.emplace_back(b, fn)
+            Caches the function pointer to avoid repeated symbol lookup at decode time.
+        backend_ptrs.push_back(b)
+        backend_buft.push_back(ggml_backend_get_default_buffer_type(b))
+
+WHY GPU FIRST: The ggml scheduler assigns ops to the first backend that
+can run them. With GPU first, ops supported by the GPU run there. CPU handles
+the rest. Reversing the order would run everything on CPU.
+
+
+## initialize_scheduler()  (llama-context.cpp lines 148–162)
+
+### Purpose
+Create the backend scheduler. The scheduler handles:
+  - Assigning each graph op to a backend device.
+  - Allocating scratch buffers for intermediate tensors.
+  - Inserting host↔device data transfers at backend boundaries.
+
+### Line-by-line:
+
+Lines 149–156: ggml_backend_sched_new(
+    backend_ptrs.data(),  — ordered list of backends (GPU first)
+    backend_buft.data(),  — corresponding buffer types
+    backend_ptrs.size(),  — count
+    graph_max_nodes(),    — pre-size internal arrays
+    parallel=false,       — sequential execution (not pipeline-parallel)
+    op_offload=true)      — allow offloading ops to non-CPU backends
+
+Lines 157–159: Error check + throw.
+
+Line 161: gf_res.reset(new llm_graph_result(graph_max_nodes()))
+    Pre-allocate the graph result object. It will be reset() before each
+    decode step, but pre-allocating avoids the first-call allocation.
+
+
+## initialize_kv_cache()  (llama-context.cpp lines 174–179)
+
+### Purpose
+Create the KV cache by calling model.create_memory.
+
+### Line-by-line:
+
+Line 175: memory.reset(model.create_memory(GGML_TYPE_F16, GGML_TYPE_F16, cparams))
+    type_k = type_v = F16: standard choice — half the memory of F32.
+    cparams: provides offload_kqv and n_ctx_seq (= kv_size per sequence).
+    model.create_memory delegates to: new llama_kv_cache(*this, F16, F16,
+        offload, n_ctx_seq, 1)
+
+
+## reserve_scheduler()  (llama-context.cpp lines 193–219)
+
+### Purpose
+Call ggml_backend_sched_reserve() with a worst-case graph. The scheduler
+measures how much scratch buffer space it needs and pre-allocates it.
+Without this, the first decode step would trigger a potentially-slow
+re-allocation inside the scheduler.
+
+### Why "worst case":
+The graph shape determines scratch buffer needs. A prefill graph with
+n_ubatch tokens needs more scratch than a decode graph with 1 token.
+We use max(n_ubatch, n_seq_max) as the worst case.
+
+### Line-by-line:
+
+Lines 194–196: n_tokens = min(n_ctx, n_ubatch); tps = n_tokens / n_seqs
+    Build a dummy ubatch of maximum size. tps = tokens per sequence.
+
+Lines 198–199: Reset graph result and scheduler.
+    gf_res->reset()             — fresh ggml context and graph
+    ggml_backend_sched_reset()  — clear any previous scheduler state
+
+Line 201: llama_batch_allocr dummy;
+    A separate temporary allocator — we don't want to dirty the context's
+    balloc with this synthetic reservation.
+
+Line 202: ubatch = dummy.ubatch_reserve(tps, n_seqs)
+    Produces a dummy ubatch with correct shapes (all zeros, doesn't matter).
+
+Lines 204–209: Fill in sequence IDs and output flags.
+    for i in 0..n_seqs:
+        seq_ids[i] = i
+        ubatch.n_seq_id[i] = 1
+        ubatch.seq_id[i]   = &seq_ids[i]
+        ubatch.output[i]   = 1     — all outputs requested (worst case)
+
+Line 212: mctx_full = memory->init_full()
+    Returns a context that simulates a FULL KV cache (all slots occupied).
+    n_kv = kv_size (worst case for the attention window).
+
+Lines 213–214: Build worst-case graph.
+    gparams = make_graph_params(ubatch, mctx_full.get())
+    gf = model.build_graph(gparams)
+
+Lines 216–218: Reserve.
+    ggml_backend_sched_reserve(sched.get(), gf)
+    The scheduler walks the graph, computes scratch buffer requirements, and
+    allocates them. Future decode steps can skip this allocation.
+
+
+## run_batch()  (llama-context.cpp lines 376–462)
+
+### Signature
+    int llama_context::run_batch(const llama_batch & batch_inp)
+
+### Called By
+    prefill(batch), decode_token(batch), decode(batch) — all three delegate here.
+
+### Returns
+    0 = success
+    1 = KV cache full (reduce batch or increase context)
+    2 = aborted by callback
+   -1 = invalid batch
+   -2 = allocation failure
+   -3 = compute failure
+
+### Line-by-line:
+
+Lines 377–379: Extract vocab and n_vocab.
+
+── Step 1: Validate batch (lines 381–387) ──────────────────────────────────────
+
+Line 382–384: balloc->init(batch_inp, vocab, memory.get(), n_seq_max, output_all=false)
+    Validates token IDs, generates null fields, checks KV continuity.
+    Returns false → return -1.
+
+Line 388: n_tokens = balloc->get_n_tokens() — total tokens in the batch.
+
+Lines 390–393: Set up output_ids.
+    n_out = n_tokens (all tokens produce logits; filtering is in get_logits_ith).
+    output_ids.assign(n_tokens, -1) — initially no mapping.
+
+── Step 2: Allocate output buffer (line 398) ──────────────────────────────────
+
+alloc_output_buffer(n_out)
+    Ensures buf_output is large enough for n_out × n_vocab floats.
+    logits.data = base pointer into buf_output.
+
+── Step 3: Allocate KV slots (lines 402–415) ──────────────────────────────────
+
+Line 403: mctx = memory->init_batch(*balloc, cparams.n_ubatch)
+    Split balloc's tokens into microbatches.
+    Speculatively allocate KV slots for all microbatches (prepare()).
+    Returns llama_kv_cache_context.
+
+Lines 404–415: Status check.
+    FAILED_PREPARE → return 1 (cache full, caller should evict).
+    Other error   → return -2.
+
+── Step 4: Process each microbatch (lines 417–452) ────────────────────────────
+
+Line 419: out_row = 0   — next available row in the logits buffer.
+
+Lines 420–452: do { ... } while (mctx->next())
+
+    Line 421: ubatch = mctx->get_ubatch()    — current microbatch
+
+    Lines 423–426: mctx->apply()
+        Commits KV slot assignments for this microbatch.
+        Updates n_kv (the attention window size).
+
+    Lines 429–432: build_graph(ubatch, mctx)
+        Three sub-steps:
+        a. model.build_graph() — construct ggml DAG
+        b. sched_alloc_graph() — assign ops to devices
+        c. gf_res->set_inputs() — write token IDs, indices, mask
+        Returns null on failure → return -2.
+
+    Lines 434–438: execute_graph(gf, batched)
+        batched = (ubatch.n_tokens > 1) → prefill path uses n_threads_batch.
+        ABORTED → return 2.
+        Other failure → return -3.
+
+    Lines 441–449: Copy logits from GPU to host.
+        t_logits = gf_res->t_logits
+        be = ggml_backend_sched_get_tensor_backend(sched, t_logits)
+            — which backend holds the logit tensor after execution
+
+        out_ptr = logits.data + out_row * n_vocab
+        ggml_backend_tensor_get_async(be, t_logits, out_ptr, 0,
+            ubatch.n_tokens * n_vocab * sizeof(float))
+            Non-blocking: initiates the transfer. synchronize() completes it.
+            For CPU backend: direct memcpy. For GPU: DMA transfer.
+
+    Line 450: out_row += ubatch.n_tokens
+
+── Step 5: Build output_ids mapping (lines 454–459) ───────────────────────────
+
+Lines 457–459: Simple identity mapping.
+    for i in 0..n_tokens: output_ids[i] = i
+    Since all tokens produce logits (no filtering), the mapping is trivial.
+    get_logits_ith(i) returns logits.data + i * n_vocab.
+
+
+## build_graph()  (llama-context.cpp lines 477–498)
+
+### Signature
+    ggml_cgraph * llama_context::build_graph(
+        const llama_ubatch & ubatch,
+        const llama_kv_cache_context * mctx)
+
+### Purpose
+Construct the ggml compute graph for one microbatch. Three phases.
+
+### Line-by-line:
+
+Line 481: gf_res->reset()
+    Clear the previous graph. Reinitializes ctx_compute (the ggml arena)
+    and creates a new empty gf. Cheap: one memset of buf_compute_meta.
+
+Line 482: ggml_backend_sched_reset(sched.get())
+    Clear scheduler's previous assignments. Required before re-using
+    the scheduler for a new graph.
+
+Lines 484–488: Build the DAG.
+    gparams = make_graph_params(ubatch, mctx)
+    gf = model.build_graph(gparams)
+    → virtual dispatch → build_arch_graph → graph constructor → build_transformer
+    If null: log error, return nullptr.
+
+Lines 490–494: ggml_backend_sched_alloc_graph(sched, gf)
+    Assigns each op to a backend. For each tensor:
+      - Check which backend supports its op type and has the input data.
+      - Allocate scratch buffers for intermediate tensors on that backend.
+      - Insert copy nodes where tensor data crosses backend boundaries.
+    If fails: log error, return nullptr.
+
+Line 496: gf_res->set_inputs(&ubatch, mctx, cparams.causal_attn)
+    Write runtime values into the input tensor buffers:
+      - token IDs → inputs.tokens
+      - KV slot indices → inputs.kv_idxs
+      - attention mask → inputs.kq_mask_f32
+
+
+## execute_graph()  (llama-context.cpp lines 511–530)
+
+### Signature
+    ggml_status llama_context::execute_graph(ggml_cgraph * gf, bool batched)
+
+### Purpose
+Dispatch the scheduled graph to all backends and return when complete.
+
+### Line-by-line:
+
+Lines 512–513: Select thread configuration.
+    batched=true  → n_threads_batch, threadpool_batch   (prefill: many tokens)
+    batched=false → n_threads, threadpool               (decode: one token)
+
+Lines 515–523: Set CPU threadpool.
+    Find the set_threadpool function pointer via ggml_backend_reg_get_proc_address.
+    set_tp(backend_cpu, tp) — assigns the threadpool to the CPU backend.
+    This controls how many CPU threads participate in this execution.
+
+Lines 525–527: Set thread counts for all backends.
+    for fn in set_n_threads_fns:
+        fn.second(fn.first, n_threads)
+    GPU backends may use n_threads to control their own parallel execution.
+
+Line 529: return ggml_backend_sched_graph_compute_async(sched.get(), gf)
+    Dispatches all ops to their assigned backends. "Async" means the scheduler
+    may return before GPU work completes. synchronize() is needed before
+    reading GPU-side results. For CPU-only execution, it blocks until done.
+
+
+## alloc_output_buffer()  (llama-context.cpp lines 536–560)
+
+### Signature
+    void llama_context::alloc_output_buffer(uint32_t n_out)
+
+### Purpose
+Ensure buf_output is large enough for n_out × n_vocab floats. Grows if needed.
+
+### Line-by-line:
+
+Lines 537–540: Calculate sizes.
+    need = n_out * n_vocab * sizeof(float)
+    have = current buffer size (0 if not allocated)
+
+Lines 542–551: Grow if needed.
+    If need > have:
+        synchronize() first (GPU might still be writing to the old buffer).
+        ggml_backend_buft_alloc_buffer(cpu_buffer_type, need)
+        WHY CPU: Logits are read by user code (argmax, temperature, etc.).
+            They must be on host. Using the CPU buffer type ensures this.
+        On failure: log error, set logits.data = nullptr.
+
+Lines 553–558: Point logits.data into the new buffer.
+    ggml_backend_buffer_clear(buf_output, 0)  — zero previous values
+    logits.data = ggml_backend_buffer_get_base(buf_output)
+    logits.size = n_out * n_vocab
+
+
+## get_logits_ith()  (llama-context.cpp lines 299–309)
+
+### Signature
+    float * llama_context::get_logits_ith(int32_t i)
+
+### Purpose
+Return the logit row for batch position i. Validates i and looks up the
+row index via output_ids[].
+
+### Line-by-line:
+
+Lines 301–303: Check logits buffer is valid.
+Line 304–307: Check i is in bounds and has a valid mapping.
+    output_ids[i] < 0 → this token didn't produce output.
+    (With the current implementation all tokens produce output, so this
+    should never be -1 after a successful decode.)
+
+Line 308: return logits.data + (size_t)output_ids[i] * model.vocab.n_tokens()
+    Row i in the logits buffer. n_tokens() = n_vocab.
+
+
+## llama_context_default_params()  (llama-context.cpp lines 45–55)
+
+    llama_context_params llama_context_default_params() {
+        return {
+            .n_ctx            = 512,
+            .n_batch          = 2048,
+            .n_ubatch         = 512,
+            .n_seq_max        = 1,
+            .n_threads        = GGML_DEFAULT_N_THREADS,
+            .n_threads_batch  = GGML_DEFAULT_N_THREADS,
+            .offload_kqv      = true,
+        };
+    }
+
+Declared in llama.h. Reasonable defaults for inference:
+  - 512-token context
+  - n_ubatch = 512 (all in one microbatch for small contexts)
+  - All layers offloaded if GPU available
+
+## graph_max_nodes()  (llama-context.cpp lines 566–568)
+
+    uint32_t llama_context::graph_max_nodes() const {
+        return std::max(8192u, 5u * model.hparams.n_layer * cparams.n_batch);
+    }
+
+Upper bound on graph node count. Used to pre-size:
+  - buf_compute_meta in gf_res
+  - Internal arrays in the ggml scheduler
+  - ggml_new_graph_custom
+
+The 5× factor: approximately 5 major op groups per transformer layer per batch
+(embedding, QKV proj, attention, FFN, norms/residuals). n_batch (not n_ubatch)
+gives the worst case for prefill.
+
+## make_graph_params()  (llama-context.cpp lines 571–583)
+
+    llm_graph_params llama_context::make_graph_params(
+        const llama_ubatch & ubatch,
+        const llama_kv_cache_context * mctx) const {
+        return {
+            .hparams     = model.hparams,
+            .cparams     = cparams,
+            .ubatch      = ubatch,         ← VALUE COPY
+            .sched       = sched.get(),
+            .backend_cpu = backend_cpu,
+            .mctx        = mctx,
+            .res         = gf_res.get(),
+        };
+    }
+
+Bundles all graph construction inputs. ubatch is copied by value because
+llm_graph_params may outlive the ubatch reference's scope.
+
+
+================================================================================
+# CALL GRAPH
+
+## Incoming
+    User code (cli.cpp)
+        → llama_context(model, params)      constructor
+        → ctx.decode(batch)                 inference entry point
+        → ctx.get_logits_ith(i)            result extraction
+
+## Outgoing (construction)
+    ggml_backend_dev_count/get/type/init    initialize_backends
+    ggml_backend_init_by_type              initialize_backends (CPU)
+    ggml_backend_sched_new                 initialize_scheduler
+    new llm_graph_result                   initialize_scheduler
+    model.create_memory(...)               initialize_kv_cache
+    dummy.ubatch_reserve                   reserve_scheduler
+    memory->init_full()                    reserve_scheduler
+    model.build_graph(gparams)             reserve_scheduler + build_graph
+    ggml_backend_sched_reserve             reserve_scheduler
+
+## Outgoing (per decode step)
+    balloc->init(batch, vocab, memory, ...)   run_batch step 1
+    alloc_output_buffer(n_out)               run_batch step 2
+    memory->init_batch(*balloc, n_ubatch)    run_batch step 3
+    mctx->apply()                            run_batch step 4
+    build_graph(ubatch, mctx)               run_batch step 4
+        → gf_res->reset()
+        → ggml_backend_sched_reset()
+        → model.build_graph(gparams)
+        → ggml_backend_sched_alloc_graph()
+        → gf_res->set_inputs()
+    execute_graph(gf, batched)              run_batch step 4
+        → ggml_backend_sched_graph_compute_async()
+    ggml_backend_tensor_get_async           run_batch logit copy
+
+
+================================================================================
+# DATA FLOW
+
+Construction:
+    llama_context_params
+        ↓ constructor
+    llama_cparams (padded, clamped values)
+        ↓ initialize_backends
+    [GPU backends] [CPU backend] → backend_ptrs, backend_buft
+        ↓ initialize_scheduler
+    ggml_backend_sched (assigns ops to backends, manages scratch buffers)
+    llm_graph_result (owns ggml context + graph)
+        ↓ initialize_kv_cache
+    llama_kv_cache (F16 K/V tensors per layer, on GPU if offload_kqv)
+        ↓ reserve_scheduler
+    scheduler pre-sized with worst-case scratch buffers
+
+Per decode step:
+    llama_batch { n_tokens, token[], pos=null, ...}
+        ↓ balloc->init()
+    Internal batch (all fields filled, validated)
+        ↓ memory->init_batch(*balloc, n_ubatch)
+    llama_kv_cache_context { ubatches[], sinfos[], i_cur=0 }
+        ↓ do-while loop (one microbatch at a time):
+    mctx->apply()  → cells updated, n_kv set
+        ↓ build_graph()
+    ggml_cgraph (DAG with input nodes for tokens, kv_idxs, kq_mask)
+        ↓ ggml_backend_sched_alloc_graph()
+    Each graph node assigned to CPU/GPU; intermediate buffers allocated
+        ↓ gf_res->set_inputs()
+    Input tensors filled: token IDs, slot indices, attention mask
+        ↓ execute_graph()
+    ggml execution: embedding lookup → transformer layers → logits
+        ↓ ggml_backend_tensor_get_async()
+    logits rows copied to host buf_output
+        ↓ output_ids[] mapping
+    get_logits_ith(i) → pointer into buf_output
+
+
+================================================================================
+# SYSTEMS ANALYSIS
+
+BACKEND SCHEDULER ROLE:
+The ggml scheduler is the key piece that makes CPU/GPU transparency possible.
+build_graph() creates a pure logical DAG with no backend assignments.
+sched_alloc_graph() analyzes the DAG and:
+  - Assigns each op to a backend based on data locality and op support.
+  - Allocates scratch buffers for intermediates ON THE ASSIGNED DEVICE.
+  - Inserts automatic copy nodes where data crosses device boundaries.
+The user never specifies "run this on GPU" in the graph — the scheduler infers it
+from weight buffer locations (marked USAGE_WEIGHTS) and backend capabilities.
+
+WHY RESERVE BEFORE FIRST DECODE:
+The scheduler's internal scratch buffers are sized at reserve() time. If
+reserve() is not called and the first decode step has a larger graph than
+the scheduler expected, it would reallocate — stalling for potentially
+hundreds of milliseconds. Pre-reserving with the worst-case graph eliminates
+this pause.
+
+ASYNC LOGIT COPY:
+ggml_backend_tensor_get_async is non-blocking for GPU backends. It initiates
+a DMA transfer from VRAM to the host buf_output buffer. The do-while loop
+can proceed to build and start the NEXT microbatch while the previous
+microbatch's logits are still being transferred. synchronize() (called
+implicitly by get_logits_ith) waits for all transfers to complete.
+
+PREFILL VS. DECODE THREADING:
+Two thread configurations exist because the workloads are different:
+  - Prefill (n_tokens > 1): large matmuls that benefit from many threads.
+    n_threads_batch and threadpool_batch apply.
+  - Decode (n_tokens = 1): small matmuls where thread overhead may dominate.
+    n_threads and threadpool apply (can be smaller for better latency).
+
+CAUSAL ATTN FLAG:
+cparams.causal_attn controls the kq_mask generation in set_input_kq_mask().
+When true: token i can only attend to positions <= pos_i.
+When false: token i can attend to any position (used for non-autoregressive
+  models or bi-directional attention, e.g., encoder cross-attention).
+Default: inherited from hparams.causal_attn (set during model loading).
+
+
+================================================================================
+# END-OF-FILE SUMMARY
+
+## Core Concepts Taught
+1. Backend scheduler: logical graph → device assignment → execution.
+2. Four-phase construction: backends → scheduler → KV cache → reservation.
+3. Microbatch loop: init_batch → [apply → build → execute → copy] × N.
+4. Async logit copy: DMA transfer overlaps with next microbatch preparation.
+5. Prefill vs. decode threading: different parallelism for different workloads.
+6. Output buffer: host-side; logits from GPU are copied here after execution.
+7. output_ids[]: maps batch positions to logit rows (handles filtered outputs).
+
+## Critical Functions
+    Constructor          — four initialization phases, pad/clamp cparams
+    initialize_backends  — GPU-first backend ordering
+    reserve_scheduler    — worst-case graph pre-sizing
+    run_batch            — the complete inference pipeline
+    build_graph          — reset → DAG → assign → set_inputs
+    execute_graph        — thread config → dispatch
+
+## Suggested Next File
+    docs/09_backend_execution.txt — how ggml's scheduler and backends execute the graph
